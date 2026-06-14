@@ -4,7 +4,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <libewf.h>
-#include <tsk/libtsk.h>
 
 #include <limits>
 #include <windows.h>
@@ -196,87 +195,6 @@ private:
 
     QString m_sourcePath;
     QFile m_file;
-};
-
-class TskImageReader final : public ImageReader
-{
-public:
-    explicit TskImageReader(const QString &sourcePath)
-        : m_sourcePath(sourcePath)
-    {
-    }
-
-    ~TskImageReader() override
-    {
-        close();
-    }
-
-    bool open(QString *errorMessage) override
-    {
-        close();
-        m_image = tsk_img_open_utf8_sing(m_sourcePath.toUtf8().constData(), TSK_IMG_TYPE_DETECT, 0);
-        if (m_image) {
-            return true;
-        }
-
-        if (errorMessage) {
-            const char *tskError = tsk_error_get();
-            *errorMessage = QStringLiteral("libtsk could not open image through TSK_IMG_TYPE_DETECT. If this is E01, rebuild libtsk with libewf support. %1")
-                .arg(tskError && tskError[0] ? QString::fromUtf8(tskError) : QString());
-        }
-        return false;
-    }
-
-    void close() override
-    {
-        if (m_image) {
-            tsk_img_close(m_image);
-            m_image = nullptr;
-        }
-    }
-
-    bool isOpen() const override
-    {
-        return m_image != nullptr;
-    }
-
-    quint64 size() const override
-    {
-        return m_image ? quint64(m_image->size) : 0;
-    }
-
-    QByteArray read(quint64 offset, quint64 size, QString *errorMessage) override
-    {
-        if (!m_image) {
-            if (errorMessage) {
-                *errorMessage = QStringLiteral("TSK image reader is not open.");
-            }
-            return {};
-        }
-
-        QByteArray data(static_cast<qsizetype>(size), Qt::Uninitialized);
-        const auto bytesRead = tsk_img_read(m_image, static_cast<TSK_OFF_T>(offset), data.data(), static_cast<size_t>(size));
-        if (bytesRead < 0 || quint64(bytesRead) != size) {
-            if (errorMessage) {
-                const char *tskError = tsk_error_get();
-                *errorMessage = QStringLiteral("libtsk read failed at offset %1 for %2. %3")
-                    .arg(offset)
-                    .arg(m_sourcePath)
-                    .arg(tskError && tskError[0] ? QString::fromUtf8(tskError) : QString());
-            }
-            return {};
-        }
-        return data;
-    }
-
-    QString backendName() const override
-    {
-        return QStringLiteral("libtsk image reader");
-    }
-
-private:
-    QString m_sourcePath;
-    TSK_IMG_INFO *m_image = nullptr;
 };
 
 class EwfImageReader final : public ImageReader
