@@ -4,6 +4,16 @@ FBBForensics is a Qt Widgets-based forensic analysis tool for examining FbinstTo
 
 It records partition metadata, Bootice-related artifacts, FbinstTool metadata, Fbinst file lists, sector coverage, and internally carved files into separate SQLite databases.
 
+## Supported Input Types
+
+The tool reads three input types in read-only mode and selects the backend automatically by file extension:
+
+- **Live USB / physical drive** (for example `\\.\PhysicalDrive2`), read via Windows `DeviceIoControl`.
+- **Raw disk image** (`.dd` and other non-E01 files), read via Qt `QFile`.
+- **EWF forensic image** (`.E01`), read via the `libewf` library.
+
+The Sleuth Kit (`libtsk`) is used afterwards for file-system and partition analysis of the opened image; it is not used to open the image itself.
+
 ## Opening The Project
 
 Open the following solution file in Visual Studio 2022:
@@ -34,6 +44,7 @@ Only source code and Visual Studio project files are stored in this repository. 
 
 - Qt 6.10.2 MSVC 2022 x64
 - The Sleuth Kit (`libtsk`) Debug and Release builds
+- libewf (Debug and Release) for EWF/E01 forensic image support
 - zlib Debug and Release libraries and DLLs
 - bzip2 Debug and Release libraries
 - Test images, recovered files, and SQLite analysis databases
@@ -80,7 +91,6 @@ The `.gitignore` file excludes files that should not be committed:
 
 ## Notes
 
-- Bootice internal file parsing is performed through `libtsk`.
-- If `libtsk` cannot open an image, the analysis fails without falling back to a non-libtsk parser.
+- Bootice partition and file-system parsing is performed through `libtsk`; image bytes are read through the input backends described in "Supported Input Types" (E01 via `libewf`, raw images and physical drives via direct file/device access).
 - Debug builds use `/MTd`, and Release builds use `/MT` to match the current local `libtsk.lib` build configuration.
 - Debug builds copy `qsqlited.dll`; Release builds copy `qsqlite.dll`.
