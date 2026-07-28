@@ -44,6 +44,10 @@ fbinsttool_carving/
 FileCarving_TestImages/
 Hidden_TestImages/
 
+# The standard carving fixtures are deliberately versioned through Git LFS.
+!FileCarving_TestImages/
+!FileCarving_TestImages/**
+
 # Bundled binary tool/dependency drops
 third-party/
 testdisk-7.2/
