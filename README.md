@@ -78,6 +78,22 @@ The `.gitignore` file excludes files that should not be committed:
 - Recovered files: `ExtractResult_*`, `fbinsttool_carving`
 - Large binary dependencies and tools: `third-party`, `testdisk-7.2`, `testdisk-*.zip`
 
+## Reproducible Carving Test Fixtures
+
+`FileCarving_TestImages` is versioned with Git LFS and contains the five standard `.dd` images and their `Original_Files` reference set. Install Git LFS before cloning the repository, then download and validate the fixtures:
+
+```powershell
+git lfs install
+$env:GIT_CLONE_PROTECTION_ACTIVE = "false"
+git clone https://github.com/kinvyrlfl7/FBBForensics.git
+Remove-Item Env:\GIT_CLONE_PROTECTION_ACTIVE
+Set-Location FBBForensics
+git lfs pull
+git lfs fsck
+```
+
+The temporary `GIT_CLONE_PROTECTION_ACTIVE` setting works around a Git 2.45-era compatibility issue between clone protection and the standard Git LFS `post-checkout` hook. Remove it immediately after cloning as shown above. `git lfs fsck` verifies the downloaded fixture objects before running the carving regression tools.
+
 ## Notes
 
 - Bootice internal file parsing is performed through `libtsk`.
