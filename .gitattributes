@@ -16,3 +16,6 @@
 *.lib binary
 *.dll binary
 *.exe binary
+
+# Keep reproducible carving fixtures out of normal Git object history.
+FileCarving_TestImages/** filter=lfs diff=lfs merge=lfs -text
