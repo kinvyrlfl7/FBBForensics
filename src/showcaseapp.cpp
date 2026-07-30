@@ -59,6 +59,31 @@ constexpr quint64 CarvingChunkSectors = 8192;
 constexpr qint64 CarvingScanWindowBytes = qint64(256) * 1024 * 1024;
 constexpr qint64 CarvingScanOverlapBytes = qint64(16) * 1024 * 1024;
 
+QString workspaceDirectory()
+{
+    QDir directory(QCoreApplication::applicationDirPath());
+    if (directory.cdUp() && directory.dirName().compare(QStringLiteral("bin"), Qt::CaseInsensitive) == 0) {
+        directory.cdUp();
+    }
+    return directory.absolutePath();
+}
+
+QString temporaryRawTemplate()
+{
+    QString directory;
+    if (QCoreApplication::instance()) {
+        const QString configured = QCoreApplication::instance()->property("FBBForensicsTempDirectory").toString().trimmed();
+        if (!configured.isEmpty()) {
+            directory = configured;
+        }
+    }
+    if (directory.isEmpty()) {
+        directory = QDir(workspaceDirectory()).filePath(QStringLiteral("fbbforensics_temp"));
+    }
+    QDir().mkpath(directory);
+    return QDir(directory).filePath(QStringLiteral("FBBForensics_E01_XXXXXX.raw"));
+}
+
 struct BenchmarkRunFinishGuard
 {
     BenchmarkRecorder *recorder = nullptr;
@@ -80,7 +105,7 @@ bool materializeSourceToRawFile(const QString &sourcePath, QTemporaryFile &rawFi
         return false;
     }
 
-    rawFile.setFileTemplate(QDir::tempPath() + QStringLiteral("/FBBForensics_E01_XXXXXX.raw"));
+    rawFile.setFileTemplate(temporaryRawTemplate());
     rawFile.setAutoRemove(true);
     if (!rawFile.open()) {
         if (errorMessage) {
@@ -339,7 +364,7 @@ ShowcaseApp::ShowcaseApp()
     m_physicalDriveCombo->setEditable(false);
     m_detectDriveButton = new QPushButton(QStringLiteral("Detect"), inputGroup);
 
-    m_outputDirEdit = new QLineEdit(QDir::currentPath(), inputGroup);
+    m_outputDirEdit = new QLineEdit(workspaceDirectory(), inputGroup);
     auto *outputBrowseButton = new QPushButton(QStringLiteral("Output..."), inputGroup);
 
     m_runButton = new QPushButton(QStringLiteral("Acquire Metadata"), inputGroup);
@@ -520,7 +545,7 @@ void ShowcaseApp::browseImage()
 
 void ShowcaseApp::browseOutputDirectory()
 {
-    const QString path = QFileDialog::getExistingDirectory(this, QStringLiteral("Select output folder"), m_outputDirEdit->text().isEmpty() ? QDir::currentPath() : m_outputDirEdit->text());
+    const QString path = QFileDialog::getExistingDirectory(this, QStringLiteral("Select output folder"), m_outputDirEdit->text().isEmpty() ? workspaceDirectory() : m_outputDirEdit->text());
     if (!path.isEmpty()) {
         m_outputDirEdit->setText(path);
     }
@@ -1338,6 +1363,7 @@ void ShowcaseApp::carveFbinstRemainingSectors()
     m_carvingThread->start();
     return;
 
+#if 0 // Legacy synchronous Fbinst carver retained temporarily for migration reference; never compiled.
     QSqlQuery create(*m_fbinstDb);
     if (!create.exec(QStringLiteral(
             "CREATE TABLE IF NOT EXISTS Fbinst_Carved_Files ("
@@ -1716,6 +1742,7 @@ void ShowcaseApp::carveFbinstRemainingSectors()
     const QString message = QStringLiteral("Internal signature carving complete. %1 files recovered from %2 candidates.").arg(recoveredCount).arg(carvingRanges.size());
     appendLog(message);
     QMessageBox::information(this, QStringLiteral("Carving complete"), message);
+#endif
 }
 
 void ShowcaseApp::applyFilter()
@@ -1781,6 +1808,12 @@ void ShowcaseApp::runAnalysis()
     const QString fbinstPath = QDir(outputPath).filePath(QStringLiteral("fbinsttool.db"));
     const QString benchmarkPath = QDir(outputPath).filePath(QStringLiteral("benchmark.db"));
     m_benchmarkDbPath = benchmarkPath;
+    const QString temporaryEvidenceDirectory = QDir(outputPath).filePath(QStringLiteral("fbbforensics_temp"));
+    if (!QDir().mkpath(temporaryEvidenceDirectory)) {
+        QMessageBox::warning(this, QStringLiteral("Invalid output folder"), QStringLiteral("Unable to create the temporary evidence workspace inside the selected output folder."));
+        return;
+    }
+    QCoreApplication::instance()->setProperty("FBBForensicsTempDirectory", temporaryEvidenceDirectory);
 
     updateProgress(0, QStringLiteral("Preparing analysis..."));
     appendLog(QStringLiteral("Evidence source queued: %1").arg(sourcePath));
@@ -1788,6 +1821,7 @@ void ShowcaseApp::runAnalysis()
     appendLog(QStringLiteral("Bootice DB: %1").arg(QFileInfo(booticePath).absoluteFilePath()));
     appendLog(QStringLiteral("Fbinst DB: %1").arg(QFileInfo(fbinstPath).absoluteFilePath()));
     appendLog(QStringLiteral("Benchmark DB: %1").arg(QFileInfo(benchmarkPath).absoluteFilePath()));
+    appendLog(QStringLiteral("E01 temporary raw workspace: %1 (auto-removed after use)").arg(QDir(temporaryEvidenceDirectory).absolutePath()));
     m_statusLabel->setText(QStringLiteral("Running analysis..."));
     m_sourceLabel->setText(sourcePath);
     m_runButton->setEnabled(false);

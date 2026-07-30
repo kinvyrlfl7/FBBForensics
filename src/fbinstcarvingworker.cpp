@@ -698,7 +698,7 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
             return result;
         }
 
-        log(QStringLiteral("Structure-aware carving enabled: signatures identify candidates, then H/Len-first format validators determine file boundaries before H/F, H/Max, and FSB fallbacks."));
+        log(QStringLiteral("Structure-aware carving enabled: signatures identify candidates, then each format-specific parser validates its own file boundary."));
         log(QStringLiteral("Fbinst carving ranges: %1 contiguous remaining ranges will be scanned internally.").arg(ranges.size()));
 
         const QString baseDir = QDir(m_params.outputDir).filePath(QStringLiteral("fbinsttool_carving"));
@@ -859,7 +859,7 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
                         }
                     }
                     if (!carved.has_value()) {
-                        updateCandidateRow(db, candidateId, QStringLiteral("Rejected"), QStringLiteral("Format validator rejected candidate"), -1, QStringLiteral("H/Len -> H/F -> H/Max -> FSB"), QString(), QStringLiteral("No strategy validated this candidate"), QStringLiteral("Signature was detected but did not pass parser validation."));
+                        updateCandidateRow(db, candidateId, QStringLiteral("Rejected"), QStringLiteral("Format-specific parser rejected candidate"), -1, QStringLiteral("Format-specific parser"), QString(), QStringLiteral("Parser validation failed"), QStringLiteral("Signature was detected but did not pass its format-specific parser validation."));
                         continue;
                     }
                     carved->logicalStart += quint64(validationBaseOffset);

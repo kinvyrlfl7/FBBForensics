@@ -678,18 +678,14 @@ BooticeCarvingWorker::Result BooticeCarvingWorker::run(const ProgressCallback &p
         QDir().mkpath(deletedRecoveryDir);
 
         log(QStringLiteral("Bootice FAT32 carving enabled: scanning free cluster ranges only; stride is one FAT32 cluster (%1 bytes).").arg(clusterBytes));
-        log(QStringLiteral("Bootice deleted-entry recovery enabled: %1 deleted file entries will be recovered by exact FAT32 metadata before remaining-cluster carving.").arg(deletedEntries.size()));
+        log(QStringLiteral("Bootice deleted-entry review enabled: %1 deleted entries will be recorded as metadata candidates. Contiguous recovery is disabled unless a verified FAT chain is available.").arg(deletedEntries.size()));
 
         SignatureCarver carver;
         QSet<QString> recoveredFingerprints;
         int recoveredCount = 0;
-        QList<BooticeCarveRange> deletedCoverage;
-
         {
-            BenchmarkStageScope deletedStage(&benchmark, QStringLiteral("Bootice Deleted Entry Exact Recovery"));
+            BenchmarkStageScope deletedStage(&benchmark, QStringLiteral("Bootice Deleted Entry Metadata Review"));
             int deletedIndex = 0;
-            quint64 bytesRead = 0;
-            quint64 bytesWritten = 0;
             for (const DeletedBooticeEntry &entry : deletedEntries) {
                 if (cancelled()) {
                     result.cancelled = true;
@@ -708,7 +704,6 @@ BooticeCarvingWorker::Result BooticeCarvingWorker::run(const ProgressCallback &p
                 const quint64 startLba = layout.dataStartLba + (entry.startCluster - 2ULL) * layout.sectorsPerCluster;
                 const quint64 endLba = layout.dataStartLba + (endCluster - 1ULL) * layout.sectorsPerCluster - 1ULL;
                 const BooticeCarveRange entryRange{entry.startCluster, endCluster, startLba, endLba};
-                deletedCoverage.append(entryRange);
                 const QString deletedLogicalSource = QStringLiteral("FAT32DeletedEntry:%1").arg(entry.name);
                 const qint64 candidateId = insertCandidateRow(db,
                     entryRange,
@@ -718,44 +713,22 @@ BooticeCarvingWorker::Result BooticeCarvingWorker::run(const ProgressCallback &p
                     QStringLiteral("FAT32 metadata"),
                     QFileInfo(entry.name).suffix().toLower(),
                     QStringLiteral("Deleted directory entry"),
-                    QStringLiteral("Detected"),
-                    QStringLiteral("FAT32 deleted directory entry queued for exact-size recovery"),
-                    QStringLiteral("Start cluster and file size were recovered from the FAT32 directory entry."));
+                    QStringLiteral("MetadataOnly"),
+                    QStringLiteral("FAT32 deleted directory entry recorded; FAT chain is not available for exact recovery"),
+                    QStringLiteral("The deleted entry supplies a start cluster and size, but not a verified cluster chain. The data remains eligible for free-cluster carving without a contiguous-file assumption."));
 
-                benchmarkProgress(QStringLiteral("Bootice Deleted Entry Exact Recovery"),
+                benchmarkProgress(QStringLiteral("Bootice Deleted Entry Metadata Review"),
                     rangeProgress(0, 15, deletedIndex, qMax(1, deletedEntries.size()), 0.0),
-                    QStringLiteral("Recovering Bootice deleted file %1/%2: %3")
+                    QStringLiteral("Reviewing Bootice deleted entry %1/%2: %3")
                         .arg(deletedIndex)
                         .arg(deletedEntries.size())
                         .arg(entry.name));
-                const QString outputPath = uniqueOutputPath(deletedRecoveryDir, entry.name);
-                const quint64 physicalStart = startLba * layout.bytesPerSector;
-                if (!copySourceRangeToFile(*reader, physicalStart, entry.fileSize, outputPath, m_params.cancelRequested, &errorMessage)) {
-                    const qint64 carvedId = insertCarvedRow(db, entryRange, deletedLogicalSource, QFileInfo(), 0, entry.fileSize > 0 ? entry.fileSize - 1ULL : 0, QStringLiteral("FAT32DeletedEntry"), QStringLiteral("Source read/write failed"), QStringLiteral("None"), QStringLiteral("Failed"), errorMessage, nullptr);
-                    updateCandidateRow(db, candidateId, QStringLiteral("Failed"), QStringLiteral("Source read/write failed"), carvedId, QStringLiteral("FAT32DeletedEntry"), QStringLiteral("FAT32DeletedEntry+ExactSize"), errorMessage, errorMessage);
-                    continue;
-                }
-                bytesRead += entry.fileSize;
-                bytesWritten += entry.fileSize;
-                const QFileInfo fileInfo = normalizeRecoveredExtension(outputPath, qMin<quint64>(entry.fileSize, 2ULL * 1024ULL * 1024ULL));
-                const QString fingerprint = QStringLiteral("%1:%2").arg(fileInfo.size()).arg(sha256ForFile(fileInfo.absoluteFilePath()));
-                if (recoveredFingerprints.contains(fingerprint)) {
-                    QFile::remove(fileInfo.absoluteFilePath());
-                    updateCandidateRow(db, candidateId, QStringLiteral("DuplicateSkipped"), QStringLiteral("Duplicate recovered file"), -1, QStringLiteral("FAT32DeletedEntry"), QStringLiteral("FAT32DeletedEntry+ExactSize"), QString(), QStringLiteral("Skipped duplicate recovered file with identical size and SHA-256."));
-                    continue;
-                }
-                recoveredFingerprints.insert(fingerprint);
-                const qint64 carvedId = insertCarvedRow(db, entryRange, deletedLogicalSource, fileInfo, 0, entry.fileSize > 0 ? entry.fileSize - 1ULL : 0, QStringLiteral("FAT32DeletedEntry+ExactSize"), QStringLiteral("Recovered by deleted FAT32 directory entry start cluster and file size"), QStringLiteral("High"), QStringLiteral("Recovered"), QStringLiteral("Exact-size deleted-entry recovery performed before remaining-cluster carving."), nullptr);
-                updateCandidateRow(db, candidateId, QStringLiteral("Recovered"), QStringLiteral("Recovered by FAT32 deleted directory entry"), carvedId, QStringLiteral("FAT32DeletedEntry"), QStringLiteral("FAT32DeletedEntry+ExactSize"), QString(), QStringLiteral("Extracted to %1").arg(fileInfo.absoluteFilePath()));
-                ++recoveredCount;
+                updateCandidateRow(db, candidateId, QStringLiteral("MetadataOnly"), QStringLiteral("No verified FAT chain available"), -1, QStringLiteral("FAT32 deleted-entry metadata"), QString(), QStringLiteral("Contiguous recovery intentionally disabled"), QStringLiteral("The entry was retained for correlation with carving results, but no file was written from an unverified contiguous range."));
             }
-            deletedStage.addBytesRead(bytesRead);
-            deletedStage.addBytesWritten(bytesWritten);
             deletedStage.addItems(deletedEntries.size());
         }
 
-        ranges = subtractCoveredClusters(ranges, deletedCoverage);
-        log(QStringLiteral("Bootice carving ranges after deleting-entry coverage subtraction: %1 contiguous free-cluster ranges remain.").arg(ranges.size()));
+        log(QStringLiteral("Bootice carving will scan all %1 contiguous free-cluster ranges; deleted-entry candidates do not reserve or exclude clusters.").arg(ranges.size()));
 
         int processedRanges = 0;
 
@@ -845,7 +818,7 @@ BooticeCarvingWorker::Result BooticeCarvingWorker::run(const ProgressCallback &p
                     localCandidate.logicalOffset -= readOffset;
                     std::optional<CarvedFile> carved = carver.validate(windowData, localCandidate);
                     if (!carved.has_value()) {
-                        updateCandidateRow(db, candidateId, QStringLiteral("Rejected"), QStringLiteral("Format validator rejected candidate"), -1, QStringLiteral("H/Len -> H/F -> H/Max -> FSB"), QString(), QStringLiteral("No strategy validated this candidate"), QStringLiteral("Signature was detected but did not pass parser validation."));
+                        updateCandidateRow(db, candidateId, QStringLiteral("Rejected"), QStringLiteral("Format-specific parser rejected candidate"), -1, QStringLiteral("Format-specific parser"), QString(), QStringLiteral("Parser validation failed"), QStringLiteral("Signature was detected but did not pass its format-specific parser validation."));
                         continue;
                     }
                     carved->logicalStart += readOffset;

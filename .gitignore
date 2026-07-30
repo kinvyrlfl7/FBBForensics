@@ -18,6 +18,7 @@ out/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
+CMakeUserPresets.json
 
 # Runtime analysis databases and SQLite journals
 *.db

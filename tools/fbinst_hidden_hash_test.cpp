@@ -120,7 +120,13 @@ int main(int argc, char *argv[])
     closeDatabase(&fbinstDb, fbinstConnection);
 
     auto cancelled = std::make_shared<std::atomic_bool>(false);
-    FbinstCarvingWorker worker(FbinstCarvingWorker::Params{sourcePath, fbinstPath, outputPath, cancelled});
+    FbinstCarvingWorker worker(FbinstCarvingWorker::Params{
+        sourcePath,
+        fbinstPath,
+        QDir(outputPath).filePath(QStringLiteral("benchmark.db")),
+        outputPath,
+        cancelled
+    });
     const FbinstCarvingWorker::Result result = worker.run(
         [&out](int value, const QString &message) {
             out << "[carve-progress] " << value << "% " << message << '\n';

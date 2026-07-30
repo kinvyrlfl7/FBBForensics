@@ -17,7 +17,9 @@ public:
     static constexpr quint32 SectorSize = 512;
     static constexpr quint32 ClusterSize = 4096;
 
-    explicit ShowcaseAnalyzer(const QString &sourcePath);
+    // Metadata-only mode avoids materializing a complete E01 image solely for
+    // libtsk root-directory enumeration. It is intended for safe CLI triage.
+    explicit ShowcaseAnalyzer(const QString &sourcePath, bool enumerateBooticeFilesystem = true);
 
     void setProgressCallback(std::function<void(int, const QString &)> callback);
     bool analyze(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QSqlDatabase &fbinstDb, QString *errorMessage = nullptr);
@@ -47,6 +49,7 @@ private:
     void reportProgress(int value, const QString &message) const;
 
     QString m_sourcePath;
+    bool m_enumerateBooticeFilesystem = true;
     std::unique_ptr<ImageReader> m_reader;
     QVector<quint32> m_primarySectors;
     QVector<quint32> m_extendedSectors;

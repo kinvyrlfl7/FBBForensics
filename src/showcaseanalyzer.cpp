@@ -1,5 +1,6 @@
 ﻿#include "showcaseanalyzer.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QMap>
@@ -15,6 +16,22 @@
 
 namespace
 {
+QString temporaryRawTemplate()
+{
+    QString directory;
+    if (QCoreApplication::instance()) {
+        const QString configured = QCoreApplication::instance()->property("FBBForensicsTempDirectory").toString().trimmed();
+        if (!configured.isEmpty()) {
+            directory = configured;
+        }
+    }
+    if (directory.isEmpty()) {
+        directory = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("fbbforensics_temp"));
+    }
+    QDir().mkpath(directory);
+    return QDir(directory).filePath(QStringLiteral("FBBForensics_E01_XXXXXX.raw"));
+}
+
 bool execQuery(QSqlQuery &query, QString *errorMessage)
 {
     if (query.exec()) {
@@ -104,7 +121,7 @@ QString readGptName(const QByteArray &entry)
 
 bool materializeReaderToRawFile(ImageReader &reader, QTemporaryFile &rawFile, QString *errorMessage)
 {
-    rawFile.setFileTemplate(QDir::tempPath() + QStringLiteral("/FBBForensics_E01_XXXXXX.raw"));
+    rawFile.setFileTemplate(temporaryRawTemplate());
     rawFile.setAutoRemove(true);
     if (!rawFile.open()) {
         if (errorMessage) {
@@ -219,8 +236,9 @@ bool looksLikeDirectoryEntry(const QByteArray &entry)
 }
 }
 
-ShowcaseAnalyzer::ShowcaseAnalyzer(const QString &sourcePath)
+ShowcaseAnalyzer::ShowcaseAnalyzer(const QString &sourcePath, bool enumerateBooticeFilesystem)
     : m_sourcePath(sourcePath)
+    , m_enumerateBooticeFilesystem(enumerateBooticeFilesystem)
 {
 }
 
@@ -268,6 +286,17 @@ bool ShowcaseAnalyzer::analyze(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
     }
     if (!recordSummary(partitionDb, QStringLiteral("image_reader"), m_reader->backendName(), errorMessage)) {
         return false;
+    }
+    if (QFileInfo(m_sourcePath).suffix().compare(QStringLiteral("e01"), Qt::CaseInsensitive) == 0) {
+        const QString temporaryDirectory = QCoreApplication::instance()
+            ? QCoreApplication::instance()->property("FBBForensicsTempDirectory").toString()
+            : QString();
+        const QString policy = temporaryDirectory.isEmpty()
+            ? QStringLiteral("System temporary directory; auto-removed after use")
+            : QStringLiteral("%1; auto-removed after use").arg(QDir(temporaryDirectory).absolutePath());
+        if (!recordSummary(partitionDb, QStringLiteral("e01_temporary_raw_policy"), policy, errorMessage)) {
+            return false;
+        }
     }
 
     reportProgress(45, QStringLiteral("Enumerating partitions..."));
@@ -765,6 +794,14 @@ bool ShowcaseAnalyzer::analyzeUltraIso(QSqlDatabase &partitionDb, QSqlDatabase &
     reportProgress(90, QStringLiteral("Analyzing Bootice FAT32 metadata..."));
     if (!analyzeBooticeFat32(startLba, sectorCount, booticeDb, errorMessage)) {
         return false;
+    }
+
+    if (!m_enumerateBooticeFilesystem) {
+        reportProgress(96, QStringLiteral("Skipping Bootice root listing in metadata-only mode..."));
+        return recordSummary(partitionDb,
+            QStringLiteral("bootice_root_listing"),
+            QStringLiteral("Skipped in metadata-only mode; use full mode to materialize E01 for libtsk root-directory enumeration."),
+            errorMessage);
     }
 
     reportProgress(96, QStringLiteral("Enumerating Bootice root directory..."));

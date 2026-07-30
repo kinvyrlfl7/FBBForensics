@@ -2144,37 +2144,15 @@ std::optional<CarvedFile> SignatureCarver::validate(const QByteArray &stream, co
     if (carverIt == availableCarvers.end() || !carverIt->carve) {
         return std::nullopt;
     }
-    struct Strategy
-    {
-        QString name;
-        bool supported = false;
-    };
-    const Strategy strategies[] = {
-        {QStringLiteral("H/Len"), carverIt->supportsHeaderLength},
-        {QStringLiteral("H/F"), carverIt->supportsHeaderFooter},
-        {QStringLiteral("H/Max"), carverIt->supportsHeaderMax},
-        {QStringLiteral("FSB"), carverIt->supportsFileStructure}
-    };
-
-    QStringList attempts;
-    for (const Strategy &strategy : strategies) {
-        if (!strategy.supported) {
-            attempts.append(QStringLiteral("%1 skipped").arg(strategy.name));
-            continue;
-        }
-        std::optional<CarvedFile> parsed = carverIt->carve(stream, offset);
-        if (!parsed.has_value()) {
-            attempts.append(QStringLiteral("%1 rejected").arg(strategy.name));
-            continue;
-        }
-        parsed->attemptedMethods = attempts.join(QStringLiteral("; "));
-        if (!parsed->attemptedMethods.isEmpty()) {
-            parsed->attemptedMethods.append(QStringLiteral("; "));
-        }
-        parsed->attemptedMethods.append(QStringLiteral("%1 validated").arg(strategy.name));
-        parsed->selectedMethod = strategy.name;
-        parsed->carvingMethod = QStringLiteral("%1+Val").arg(strategy.name);
-        return parsed;
+    std::optional<CarvedFile> parsed = carverIt->carve(stream, offset);
+    if (!parsed.has_value()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+
+    // Each format parser owns its boundary strategy (for example, a footer,
+    // length field, CRC, or a structural chain).  Do not report synthetic
+    // fallback stages unless distinct implementations were actually run.
+    parsed->attemptedMethods = QStringLiteral("Format-specific parser validated");
+    parsed->selectedMethod = QStringLiteral("FormatSpecific");
+    return parsed;
 }

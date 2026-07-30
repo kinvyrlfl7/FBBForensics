@@ -1,0 +1,49 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/out/${presetName}"
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "cacheVariables": {
+        "FBBFORENSICS_BUILD_APPLICATION": "ON",
+        "FBBFORENSICS_AUTO_BOOTSTRAP_DEPS": "OFF"
+      }
+    },
+    {
+      "name": "release-bootstrap",
+      "inherits": "base",
+      "cacheVariables": {
+        "FBBFORENSICS_BUILD_APPLICATION": "ON",
+        "FBBFORENSICS_AUTO_BOOTSTRAP_DEPS": "ON",
+        "FBBFORENSICS_DEPS_ROOT": "${sourceDir}/out/release-bootstrap/deps/forensics-deps"
+      }
+    },
+    {
+      "name": "smoke-cli",
+      "inherits": "base",
+      "cacheVariables": {
+        "FBBFORENSICS_BUILD_APPLICATION": "OFF",
+        "FBBFORENSICS_BUILD_E01_SMOKE_CLI": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "smoke-cli-release",
+      "configurePreset": "smoke-cli",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-bootstrap-release",
+      "configurePreset": "release-bootstrap",
+      "configuration": "Release"
+    }
+  ]
+}
