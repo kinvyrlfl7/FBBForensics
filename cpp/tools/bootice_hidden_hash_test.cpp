@@ -1,4 +1,9 @@
-#include "fbinstcarvingworker.h"
+// Bootice twin of fbinst_hidden_hash_test.
+// Analyzes a source image, runs BooticeCarvingWorker, and MD5-compares every
+// recovered object against the original CFReDS file set.
+// The source image is opened read-only; nothing is written back to it.
+
+#include "booticecarvingworker.h"
 #include "showcaseanalyzer.h"
 
 #include <QCoreApplication>
@@ -65,7 +70,7 @@ int main(int argc, char *argv[])
     QTextStream err(stderr);
 
     if (app.arguments().size() != 4) {
-        err << "Usage: fbinst_hidden_hash_test <source-image> <original-files-root> <output-root>\n";
+        err << "Usage: bootice_hidden_hash_test <source-image> <original-files-root> <output-root>\n";
         return 1;
     }
 
@@ -84,9 +89,10 @@ int main(int argc, char *argv[])
     const QString partitionPath = QDir(outputPath).filePath(QStringLiteral("partition.db"));
     const QString booticePath = QDir(outputPath).filePath(QStringLiteral("bootice.db"));
     const QString fbinstPath = QDir(outputPath).filePath(QStringLiteral("fbinsttool.db"));
-    const QString partitionConnection = QStringLiteral("hidden-test-partition");
-    const QString booticeConnection = QStringLiteral("hidden-test-bootice");
-    const QString fbinstConnection = QStringLiteral("hidden-test-fbinst");
+    const QString benchmarkPath = QDir(outputPath).filePath(QStringLiteral("benchmark.db"));
+    const QString partitionConnection = QStringLiteral("bootice-test-partition");
+    const QString booticeConnection = QStringLiteral("bootice-test-bootice");
+    const QString fbinstConnection = QStringLiteral("bootice-test-fbinst");
     QSqlDatabase partitionDb;
     QSqlDatabase booticeDb;
     QSqlDatabase fbinstDb;
@@ -120,8 +126,8 @@ int main(int argc, char *argv[])
     closeDatabase(&fbinstDb, fbinstConnection);
 
     auto cancelled = std::make_shared<std::atomic_bool>(false);
-    FbinstCarvingWorker worker(FbinstCarvingWorker::Params{sourcePath, fbinstPath, outputPath, cancelled});
-    const FbinstCarvingWorker::Result result = worker.run(
+    BooticeCarvingWorker worker(BooticeCarvingWorker::Params{sourcePath, booticePath, benchmarkPath, outputPath, cancelled});
+    const BooticeCarvingWorker::Result result = worker.run(
         [&out](int value, const QString &message) {
             out << "[carve-progress] " << value << "% " << message << '\n';
             out.flush();
@@ -164,7 +170,7 @@ int main(int argc, char *argv[])
     QHash<QByteArray, int> matchedHashes;
     int recoveredCount = 0;
     int exactMatchCount = 0;
-    const QString recoveryPath = QDir(outputPath).filePath(QStringLiteral("fbinsttool_carving/internal"));
+    const QString recoveryPath = QDir(outputPath).filePath(QStringLiteral("bootice_carving"));
     QDirIterator recoveredIt(recoveryPath, QDir::Files, QDirIterator::Subdirectories);
     while (recoveredIt.hasNext()) {
         const QString path = recoveredIt.next();

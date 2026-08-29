@@ -4,6 +4,8 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "FBBForensics", "FBBForensics.vcxproj", "{7F1E3B8B-39A3-4DFB-A2A2-0A54A6B4F8B5}"
 EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "FBBForensicsCLI", "FBBForensicsCLI.vcxproj", "{D1D7300E-3CA0-4624-A7E7-F6412AB36F02}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -14,6 +16,10 @@ Global
 		{7F1E3B8B-39A3-4DFB-A2A2-0A54A6B4F8B5}.Debug|x64.Build.0 = Debug|x64
 		{7F1E3B8B-39A3-4DFB-A2A2-0A54A6B4F8B5}.Release|x64.ActiveCfg = Release|x64
 		{7F1E3B8B-39A3-4DFB-A2A2-0A54A6B4F8B5}.Release|x64.Build.0 = Release|x64
+		{D1D7300E-3CA0-4624-A7E7-F6412AB36F02}.Debug|x64.ActiveCfg = Debug|x64
+		{D1D7300E-3CA0-4624-A7E7-F6412AB36F02}.Debug|x64.Build.0 = Debug|x64
+		{D1D7300E-3CA0-4624-A7E7-F6412AB36F02}.Release|x64.ActiveCfg = Release|x64
+		{D1D7300E-3CA0-4624-A7E7-F6412AB36F02}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -15,6 +15,19 @@
 
 namespace
 {
+constexpr quint32 MinimumSignatureRunSectors = 32;
+constexpr quint32 RepeatedSignatureCoverageSectors = 64;
+constexpr quint32 MaxRecoverableSignatureLeadGapSectors = 31;
+constexpr quint64 BooticeFirstMetadataGroupStart = 96;
+constexpr quint64 BooticeMarkerSector = 99;
+constexpr quint64 BooticeSecondMetadataGroupStart = 249;
+constexpr quint64 BooticeMetadataGroupSectors = 3;
+constexpr quint64 BooticeVbrWindowStart = 0x3F;
+constexpr quint64 BooticeVbrWindowEnd = 0x5F;
+constexpr int BooticePartitionEntryOffset = 0x1EE;
+constexpr int BooticePartitionEntrySize = 16;
+constexpr int MbrPartitionEntryOffset = 0x1BE;
+
 bool execQuery(QSqlQuery &query, QString *errorMessage)
 {
     if (query.exec()) {
@@ -287,7 +300,8 @@ bool ShowcaseAnalyzer::resetPartitionSchema(QSqlDatabase &database, QString *err
 {
     const QStringList drops{
         QStringLiteral("DROP TABLE IF EXISTS Partitions"),
-        QStringLiteral("DROP TABLE IF EXISTS AnalysisSummary")
+        QStringLiteral("DROP TABLE IF EXISTS AnalysisSummary"),
+        QStringLiteral("DROP TABLE IF EXISTS HiddenAreaCandidates")
     };
     for (const QString &sql : drops) {
         if (!execSql(database, sql, errorMessage)) {
@@ -350,7 +364,27 @@ bool ShowcaseAnalyzer::createPartitionTables(QSqlDatabase &database, QString *er
         QStringLiteral(
             "CREATE TABLE IF NOT EXISTS AnalysisSummary ("
             "Summary_Key TEXT PRIMARY KEY,"
-            "Summary_Value TEXT)")
+            "Summary_Value TEXT)"),
+        QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS HiddenAreaCandidates ("
+            "Candidate_ID INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "Tool TEXT NOT NULL,"
+            "Base_LBA INTEGER NOT NULL,"
+            "Signature_Run INTEGER NOT NULL,"
+            "Signature_Lead_Gap INTEGER NOT NULL,"
+            "Counter_Run INTEGER NOT NULL,"
+            "Distance_Run INTEGER NOT NULL,"
+            "AA55_Run INTEGER NOT NULL,"
+            "Normal_Partition_Run INTEGER NOT NULL,"
+            "Detection_Mode TEXT NOT NULL,"
+            "Signature_Evidence TEXT NOT NULL,"
+            "Structural_Anchor TEXT NOT NULL,"
+            "Topology_Status TEXT NOT NULL,"
+            "Metadata_Chain TEXT NOT NULL,"
+            "Filesystem_Chain TEXT NOT NULL,"
+            "Structure_Status TEXT NOT NULL,"
+            "Final_Status TEXT NOT NULL,"
+            "Reason TEXT)")
     };
     for (const QString &sql : creates) {
         if (!execSql(database, sql, errorMessage)) {
@@ -619,76 +653,680 @@ QString ShowcaseAnalyzer::dataAreaToString(quint8 area)
     return area == 0 ? QStringLiteral("Primary") : QStringLiteral("Extended");
 }
 
-bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QSqlDatabase &fbinstDb, QString *errorMessage)
+QString ShowcaseAnalyzer::candidateToolName(CandidateTool tool)
 {
+    return tool == CandidateTool::Bootice ? QStringLiteral("Bootice/EasyBoot") : QStringLiteral("FbinstTool");
+}
+
+bool booticePartitionEntriesMatch(const QByteArray &first, const QByteArray &second)
+{
+    return first.size() >= ShowcaseAnalyzer::SectorSize && second.size() >= ShowcaseAnalyzer::SectorSize
+        && first.mid(BooticePartitionEntryOffset, BooticePartitionEntrySize)
+            == second.mid(BooticePartitionEntryOffset, BooticePartitionEntrySize);
+}
+
+bool ShowcaseAnalyzer::isStrongCandidate(const CandidateEvidence &evidence)
+{
+    if (evidence.signatureRun < MinimumSignatureRunSectors
+        || evidence.signatureLeadGap > MaxRecoverableSignatureLeadGapSectors
+        || evidence.signatureLeadGap + evidence.signatureRun < RepeatedSignatureCoverageSectors
+        || evidence.aa55Run < RepeatedSignatureCoverageSectors) {
+        return false;
+    }
+    return evidence.tool == CandidateTool::Fbinst
+        ? evidence.counterRun >= RepeatedSignatureCoverageSectors
+        : evidence.counterRun >= RepeatedSignatureCoverageSectors
+            && evidence.distanceRun >= MinimumSignatureRunSectors
+            && evidence.normalPartitionRun >= RepeatedSignatureCoverageSectors;
+}
+
+bool ShowcaseAnalyzer::isSignatureAt(CandidateTool tool, quint64 lba, QString *errorMessage) const
+{
+    if (!m_reader || lba >= m_reader->size() / SectorSize) {
+        return false;
+    }
+    const QByteArray sector = readBytes(*m_reader, lba * SectorSize, SectorSize, errorMessage);
+    const int offset = tool == CandidateTool::Bootice ? 0x47 : 0x1B4;
+    const QByteArray signature = tool == CandidateTool::Bootice ? QByteArrayLiteral("-ELM") : QByteArrayLiteral("FBBF");
+    return sector.size() == SectorSize && sector.mid(offset, signature.size()) == signature;
+}
+
+ShowcaseAnalyzer::CandidateEvidence ShowcaseAnalyzer::measureCandidate(CandidateTool tool, quint64 baseLba, const QByteArray &sectors) const
+{
+    CandidateEvidence evidence;
+    evidence.tool = tool;
+    evidence.baseLba = baseLba;
+
+    const int signatureOffset = tool == CandidateTool::Bootice ? 0x47 : 0x1B4;
+    const QByteArray signature = tool == CandidateTool::Bootice ? QByteArrayLiteral("-ELM") : QByteArrayLiteral("FBBF");
+    const int counterOffset = tool == CandidateTool::Bootice ? 0x1BC : 0x1AE;
+    const int distanceOffset = 0x1C;
+    const quint16 firstFbinstCounter = readLe16(sectors, counterOffset);
+    const quint8 firstBooticeCounter = static_cast<quint8>(sectors[counterOffset]);
+    const quint16 firstDistance = readLe16(sectors, distanceOffset);
+    const int sectorCount = sectors.size() / int(SectorSize);
+    const quint64 imageSectors = m_reader ? m_reader->size() / SectorSize : 0;
+
+    quint32 currentSignatureRun = 0;
+    quint32 currentSignatureStart = 0;
+    for (int index = 0; index < sectorCount; ++index) {
+        const int offset = index * int(SectorSize);
+        if (sectors.mid(offset + signatureOffset, signature.size()) == signature) {
+            if (currentSignatureRun == 0) {
+                currentSignatureStart = quint32(index);
+            }
+            ++currentSignatureRun;
+            if (currentSignatureRun > evidence.signatureRun) {
+                evidence.signatureRun = currentSignatureRun;
+                evidence.signatureLeadGap = currentSignatureStart;
+            }
+        } else {
+            currentSignatureRun = 0;
+        }
+        const bool counterMatches = tool == CandidateTool::Bootice
+            ? static_cast<quint8>(sectors[offset + counterOffset]) == quint8(firstBooticeCounter + index)
+            : readLe16(sectors, offset + counterOffset) == quint16(firstFbinstCounter + index);
+        if (counterMatches && evidence.counterRun == quint32(index)) {
+            ++evidence.counterRun;
+        }
+        if (tool == CandidateTool::Bootice
+            && readLe16(sectors, offset + distanceOffset) == quint16(firstDistance - index)
+            && evidence.distanceRun == quint32(index)) {
+            ++evidence.distanceRun;
+        }
+        if (readLe16(sectors, offset + 510) == 0xAA55 && evidence.aa55Run == quint32(index)) {
+            ++evidence.aa55Run;
+        }
+        if (tool == CandidateTool::Bootice) {
+            const quint8 partitionType = static_cast<quint8>(sectors[offset + MbrPartitionEntryOffset + 4]);
+            const quint32 partitionStart = readLe32(sectors, offset + MbrPartitionEntryOffset + 8);
+            const quint32 partitionSectors = readLe32(sectors, offset + MbrPartitionEntryOffset + 12);
+            const bool normalPartitionMatches = partitionType != 0 && partitionStart != 0 && partitionSectors != 0
+                && quint64(partitionStart) < imageSectors
+                && quint64(partitionSectors) <= imageSectors - quint64(partitionStart);
+            if (normalPartitionMatches && evidence.normalPartitionRun == quint32(index)) {
+                ++evidence.normalPartitionRun;
+            }
+        }
+    }
+
+    if (isStrongCandidate(evidence)) {
+        evidence.signatureEvidence = QStringLiteral("Present");
+        evidence.topologyStatus = QStringLiteral("StrongCandidate");
+        evidence.reason = evidence.signatureLeadGap == 0
+            ? QStringLiteral("64-sector signature coverage, counter, AA55, and normal MBR partition runs are consistent.")
+            : QStringLiteral("64-sector signature coverage begins after %1 damaged leading sector(s); counter, AA55, and normal MBR partition topology remain anchored at the recovered base.")
+                .arg(evidence.signatureLeadGap);
+    } else if (evidence.signatureRun >= 2) {
+        evidence.signatureEvidence = QStringLiteral("Partial");
+        evidence.topologyStatus = QStringLiteral("Suspected");
+        evidence.reason = QStringLiteral("Repeated signature exists, but the 64-sector coverage requirement is not met.");
+    } else if (evidence.counterRun >= MinimumSignatureRunSectors || evidence.aa55Run >= MinimumSignatureRunSectors) {
+        evidence.signatureEvidence = evidence.signatureRun == 1 ? QStringLiteral("Partial") : QStringLiteral("Absent");
+        evidence.topologyStatus = QStringLiteral("Suspected");
+        evidence.reason = QStringLiteral("Only a partial signature remains while a core repeated structure persists.");
+    } else {
+        evidence.signatureEvidence = evidence.signatureRun == 1 ? QStringLiteral("Partial") : QStringLiteral("Absent");
+        evidence.topologyStatus = QStringLiteral("WeakCandidate");
+        evidence.reason = QStringLiteral("Only one tool signature was found.");
+    }
+    return evidence;
+}
+
+QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanRepeatedSignatureCandidates(QString *errorMessage) const
+{
+    QVector<CandidateEvidence> candidates;
     if (!m_reader || !m_reader->isOpen()) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Image reader is not open.");
         }
-        return false;
+        return candidates;
     }
 
+    constexpr quint64 ChunkBytes = 4ULL * 1024ULL * 1024ULL;
+    const quint64 totalSectors = m_reader->size() / SectorSize;
+    QSet<QString> observedCandidates;
+    const auto appendCandidate = [&](CandidateTool tool, quint64 baseLba) -> bool {
+        const QString key = QStringLiteral("%1:%2").arg(static_cast<int>(tool)).arg(baseLba);
+        if (observedCandidates.contains(key)) {
+            return true;
+        }
+        observedCandidates.insert(key);
+
+        const quint64 evidenceSectors = qMin<quint64>(
+            RepeatedSignatureCoverageSectors + MaxRecoverableSignatureLeadGapSectors,
+            totalSectors - baseLba);
+        const QByteArray evidenceBytes = readBytes(*m_reader, baseLba * SectorSize, evidenceSectors * SectorSize, errorMessage);
+        if (quint64(evidenceBytes.size()) != evidenceSectors * SectorSize) {
+            return false;
+        }
+        candidates.append(measureCandidate(tool, baseLba, evidenceBytes));
+        return true;
+    };
+    int lastProgress = -1;
+    for (quint64 chunkLba = 0; chunkLba < totalSectors; chunkLba += ChunkBytes / SectorSize) {
+        const quint64 sectorsToRead = qMin(ChunkBytes / SectorSize, totalSectors - chunkLba);
+        const QByteArray chunk = readBytes(*m_reader, chunkLba * SectorSize, sectorsToRead * SectorSize, errorMessage);
+        if (quint64(chunk.size()) != sectorsToRead * SectorSize) {
+            return {};
+        }
+
+        for (quint64 index = 0; index < sectorsToRead; ++index) {
+            const quint64 lba = chunkLba + index;
+            const int offset = int(index * SectorSize);
+            for (const CandidateTool tool : {CandidateTool::Bootice, CandidateTool::Fbinst}) {
+                const int signatureOffset = tool == CandidateTool::Bootice ? 0x47 : 0x1B4;
+                const QByteArray signature = tool == CandidateTool::Bootice ? QByteArrayLiteral("-ELM") : QByteArrayLiteral("FBBF");
+                if (chunk.mid(offset + signatureOffset, signature.size()) != signature) {
+                    continue;
+                }
+
+                bool previousMatches = false;
+                if (index > 0) {
+                    const int previousOffset = offset - int(SectorSize) + signatureOffset;
+                    previousMatches = chunk.mid(previousOffset, signature.size()) == signature;
+                } else if (lba > 0) {
+                    QString previousError;
+                    previousMatches = isSignatureAt(tool, lba - 1, &previousError);
+                    if (!previousError.isEmpty()) {
+                        if (errorMessage) {
+                            *errorMessage = previousError;
+                        }
+                        return {};
+                    }
+                }
+                if (previousMatches) {
+                    continue;
+                }
+
+                const quint64 backtrackLimit = qMin<quint64>(MaxRecoverableSignatureLeadGapSectors, lba);
+                for (quint64 backtrack = 0; backtrack <= backtrackLimit; ++backtrack) {
+                    if (!appendCandidate(tool, lba - backtrack)) {
+                        return {};
+                    }
+                }
+            }
+        }
+
+        const int progress = 62 + int((chunkLba + sectorsToRead) * 12ULL / qMax<quint64>(1, totalSectors));
+        if (progress != lastProgress) {
+            reportProgress(progress, QStringLiteral("Scanning sector-aligned chunks for repeated hidden-area signatures..."));
+            lastProgress = progress;
+        }
+    }
+    return candidates;
+}
+
+QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCandidates(QString *errorMessage) const
+{
+    QVector<CandidateEvidence> candidates;
+    if (!m_reader || !m_reader->isOpen()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("Image reader is not open.");
+        }
+        return candidates;
+    }
+
+    constexpr quint64 ChunkBytes = 64ULL * 1024ULL * 1024ULL;
+    constexpr quint64 ChunkSectors = ChunkBytes / SectorSize;
+    constexpr quint64 BooticeLookaheadSectors = BooticeSecondMetadataGroupStart + BooticeMetadataGroupSectors - 1;
+    const quint64 totalSectors = m_reader->size() / SectorSize;
+    QSet<QString> observed;
+    const auto append = [&](CandidateTool tool, quint64 baseLba, const QString &anchor, const QString &reason) {
+        const QString key = QStringLiteral("%1:%2").arg(static_cast<int>(tool)).arg(baseLba);
+        if (observed.contains(key)) {
+            return;
+        }
+        observed.insert(key);
+        CandidateEvidence candidate;
+        candidate.tool = tool;
+        candidate.baseLba = baseLba;
+        candidate.signatureEvidence = QStringLiteral("Absent");
+        candidate.structuralAnchor = anchor;
+        candidate.topologyStatus = QStringLiteral("StructureCandidate");
+        candidate.reason = reason;
+        candidates.append(candidate);
+    };
+
+    int lastProgress = -1;
+    for (quint64 chunkLba = 0; chunkLba < totalSectors; chunkLba += ChunkSectors) {
+        const quint64 baseSectors = qMin(ChunkSectors, totalSectors - chunkLba);
+        const quint64 sectorsToRead = qMin(baseSectors + BooticeLookaheadSectors, totalSectors - chunkLba);
+        const QByteArray chunk = readBytes(*m_reader, chunkLba * SectorSize, sectorsToRead * SectorSize, errorMessage);
+        if (quint64(chunk.size()) != sectorsToRead * SectorSize) {
+            return {};
+        }
+        const auto *bytes = reinterpret_cast<const uchar *>(chunk.constData());
+        const auto read16 = [](const uchar *data) {
+            return quint16(data[0]) | (quint16(data[1]) << 8);
+        };
+        const auto read32 = [](const uchar *data) {
+            return quint32(data[0]) | (quint32(data[1]) << 8)
+                | (quint32(data[2]) << 16) | (quint32(data[3]) << 24);
+        };
+
+        for (quint64 index = 0; index < baseSectors; ++index) {
+            const quint64 lba = chunkLba + index;
+            const auto *sector = bytes + index * SectorSize;
+
+            // A valid Fbinst Sub-MBR at sector S identifies its MBR base as S - 64.
+            if (lba >= 64) {
+                const quint16 version = read16(sector + 4);
+                const quint16 listUsed = read16(sector + 6);
+                const quint16 listSize = read16(sector + 8);
+                const quint32 primarySize = read16(sector + 10);
+                const quint32 extendedSize = read32(sector + 12);
+                const quint8 major = static_cast<quint8>(version & 0x00FF);
+                const quint8 minor = static_cast<quint8>((version >> 8) & 0x00FF);
+                const quint64 baseLba = lba - 64ULL;
+                const quint64 totalArea = quint64(primarySize) + extendedSize;
+                // A structure-only match must contain an actual file-list record.  An empty
+                // list is valid for a signed image but too weak to identify an unsigned one.
+                const bool firstFileListEntryPresent = index + 4ULL < sectorsToRead
+                    && sector[4ULL * SectorSize] != 0;
+                if (major > 0 && major <= 9 && minor <= 99
+                    && listUsed > 0 && listUsed <= listSize && firstFileListEntryPresent
+                    && primarySize >= 68ULL + listSize
+                    && totalArea > 0 && totalArea <= totalSectors - baseLba) {
+                    append(CandidateTool::Fbinst, baseLba, QStringLiteral("FbinstSubMBR"),
+                        QStringLiteral("Sector %1 is a plausible Fbinst Sub-MBR; base LBA was derived as sector - 64.").arg(lba));
+                }
+            }
+
+            // Bootice metadata is grouped at +96..+98 and +249..+251; +99 is its marker sector.
+            if (lba + BooticeLookaheadSectors < totalSectors) {
+                const auto *sector96 = sector + BooticeFirstMetadataGroupStart * SectorSize;
+                const auto *sector249 = sector + BooticeSecondMetadataGroupStart * SectorSize;
+                const quint8 type = sector96[BooticePartitionEntryOffset + 4];
+                const quint32 relativeStart = read32(sector96 + BooticePartitionEntryOffset + 8);
+                const quint32 sectorCount = read32(sector96 + BooticePartitionEntryOffset + 12);
+                const quint64 volumeStart = lba + quint64(relativeStart);
+                const bool rangeValid = type != 0 && relativeStart != 0 && sectorCount != 0
+                    && volumeStart < totalSectors && quint64(sectorCount) <= totalSectors - volumeStart;
+                const bool duplicateMatches = std::equal(
+                    sector96 + BooticePartitionEntryOffset,
+                    sector96 + BooticePartitionEntryOffset + BooticePartitionEntrySize,
+                    sector249 + BooticePartitionEntryOffset);
+                if (rangeValid && duplicateMatches) {
+                    append(CandidateTool::Bootice, lba, QStringLiteral("BooticeMetadataGroups96_98_99_249_251"),
+                        QStringLiteral("Bootice metadata groups +96..+98 and +249..+251 are present; the full 16-byte hidden-partition entries at +96/+249 match and FAT32 validation is pending."));
+                }
+            }
+        }
+
+        const int progress = 74 + int((chunkLba + baseSectors) * 10ULL / qMax<quint64>(1, totalSectors));
+        if (progress != lastProgress) {
+            reportProgress(progress, QStringLiteral("Scanning structural hidden-area anchors regardless of signature evidence..."));
+            lastProgress = progress;
+        }
+    }
+    return candidates;
+}
+
+ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeBooticeStructure(quint64 baseLba) const
+{
+    StructureProbe probe;
+    if (!m_reader || !m_reader->isOpen()) {
+        probe.reason = QStringLiteral("Image reader is not open.");
+        return probe;
+    }
+
+    QString readError;
+    const QByteArray sector64 = readBytes(*m_reader, (baseLba + 64ULL) * SectorSize, SectorSize, &readError);
+    const QByteArray sector96 = readBytes(*m_reader, (baseLba + BooticeFirstMetadataGroupStart) * SectorSize, SectorSize, &readError);
+    const QByteArray sector249 = readBytes(*m_reader, (baseLba + BooticeSecondMetadataGroupStart) * SectorSize, SectorSize, &readError);
+    if (sector64.size() != SectorSize || sector96.size() != SectorSize || sector249.size() != SectorSize) {
+        probe.reason = readError.isEmpty() ? QStringLiteral("Bootice metadata sectors could not be read.") : readError;
+        return probe;
+    }
+
+    const quint8 partitionType = static_cast<quint8>(sector96[BooticePartitionEntryOffset + 4]);
+    const quint32 relativeStartLba = readLe32(sector96, BooticePartitionEntryOffset + 8);
+    const quint32 sectorCount = readLe32(sector96, BooticePartitionEntryOffset + 12);
+    const quint64 startLba = baseLba + quint64(relativeStartLba);
+    const quint64 imageSectors = m_reader->size() / SectorSize;
+    const bool duplicateMatches = booticePartitionEntriesMatch(sector96, sector249);
+    const bool sector64Mbr = readLe16(sector64, 510) == 0xAA55;
+    const bool rangeValid = partitionType != 0 && relativeStartLba != 0 && sectorCount != 0
+        && startLba < imageSectors && quint64(sectorCount) <= imageSectors - startLba;
+    const bool metadataBaseChain = sector64Mbr && duplicateMatches && rangeValid;
+    if (!metadataBaseChain) {
+        probe.reason = QStringLiteral("Bootice structural metadata chain failed: sector 64 MBR, full sector 96/249 partition-entry consistency, or hidden range is invalid.");
+        return probe;
+    }
+
+    const QByteArray bootSector = readBytes(*m_reader, startLba * SectorSize, SectorSize, &readError);
+    if (bootSector.size() != SectorSize) {
+        probe.reason = readError.isEmpty() ? QStringLiteral("Bootice hidden FAT32 boot sector could not be read.") : readError;
+        return probe;
+    }
+    const quint16 bytesPerSector = readLe16(bootSector, 11);
+    const quint8 sectorsPerCluster = static_cast<quint8>(bootSector[13]);
+    const quint16 reservedSectors = readLe16(bootSector, 14);
+    const quint8 fatCount = static_cast<quint8>(bootSector[16]);
+    const quint32 totalSectors = readLe16(bootSector, 19) != 0 ? readLe16(bootSector, 19) : readLe32(bootSector, 32);
+    const quint32 fatSize = readLe16(bootSector, 22) != 0 ? readLe16(bootSector, 22) : readLe32(bootSector, 36);
+    const quint32 rootCluster = readLe32(bootSector, 44);
+    const quint64 dataStart = quint64(reservedSectors) + quint64(fatCount) * fatSize;
+    const quint64 fatStartLba = startLba + reservedSectors;
+    const quint64 effectiveTotal = totalSectors == 0 ? sectorCount : qMin<quint64>(totalSectors, sectorCount);
+    const quint64 clusterCount = dataStart < effectiveTotal && sectorsPerCluster != 0
+        ? (effectiveTotal - dataStart) / sectorsPerCluster : 0;
+    const QByteArray vbrWindow = readBytes(*m_reader, (baseLba + BooticeVbrWindowStart) * SectorSize,
+        (BooticeVbrWindowEnd - BooticeVbrWindowStart + 1) * SectorSize, &readError);
+    bool vbrWindowChain = vbrWindow.size() == int((BooticeVbrWindowEnd - BooticeVbrWindowStart + 1) * SectorSize);
+    for (quint64 index = 0; vbrWindowChain && index <= BooticeVbrWindowEnd - BooticeVbrWindowStart; ++index) {
+        const int offset = int(index * SectorSize);
+        const quint8 type = static_cast<quint8>(vbrWindow[offset + MbrPartitionEntryOffset + 4]);
+        const quint32 partitionStart = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 8);
+        const quint32 partitionSectors = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 12);
+        const quint16 visibleReserved = readLe16(vbrWindow, offset + 0x0E);
+        vbrWindowChain = vbrWindow.mid(offset + 0x47, 4) == QByteArrayLiteral("-ELM")
+            && type != 0 && partitionStart != 0 && partitionSectors != 0
+            && quint64(partitionStart) < imageSectors
+            && quint64(partitionSectors) <= imageSectors - quint64(partitionStart)
+            && visibleReserved != 0
+            && baseLba + BooticeVbrWindowStart + index + visibleReserved == fatStartLba;
+    }
+    probe.metadataChain = vbrWindowChain;
+    if (!probe.metadataChain) {
+        probe.reason = QStringLiteral("Bootice VBR window 0x3F..0x5F does not preserve the -ELM, normal partition, and Reserved-Area-to-FAT relationship.");
+        return probe;
+    }
+    probe.filesystemChain = static_cast<quint8>(bootSector[510]) == 0x55
+        && static_cast<quint8>(bootSector[511]) == 0xAA
+        && bytesPerSector == SectorSize
+        && isPowerOfTwo(sectorsPerCluster)
+        && reservedSectors > 0
+        && fatCount > 0
+        && fatSize > 0
+        && clusterCount > 0
+        && rootCluster >= 2
+        && rootCluster <= clusterCount + 1;
+    probe.reason = probe.filesystemChain
+        ? QStringLiteral("Bootice metadata and FAT32 BPB/layout chains passed.")
+        : QStringLiteral("Bootice metadata passed, but the hidden FAT32 BPB/layout chain failed.");
+    return probe;
+}
+
+bool ShowcaseAnalyzer::validateFbinstFileList(ImageReader &reader, quint64 baseLba, quint16 fbinstVersion, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage) const
+{
+    if (header.listUsed == 0) {
+        return true;
+    }
+    const QByteArray fileListSectors = readBytes(reader, SectorSize * (baseLba + 68ULL), SectorSize * quint64(header.listUsed), errorMessage);
+    if (fileListSectors.size() != int(SectorSize * quint64(header.listUsed))) {
+        return false;
+    }
+    QByteArray fileList;
+    fileList.reserve(int(quint64(header.listUsed) * 510ULL));
+    for (quint16 index = 0; index < header.listUsed; ++index) {
+        fileList.append(fileListSectors.constData() + int(index) * int(SectorSize), 510);
+    }
+
+    const quint8 versionMajor = static_cast<quint8>(fbinstVersion & 0x00FF);
+    const quint8 versionMinor = static_cast<quint8>((fbinstVersion >> 8) & 0x00FF);
+    const int entryHeaderSize = (versionMajor > 1 || (versionMajor == 1 && versionMinor >= 7)) ? 18 : 14;
+    const quint64 primaryDataStart = 68ULL + header.listSize;
+    const quint64 extendedStart = primarySize;
+    const quint64 extendedEnd = extendedStart + extendedSize;
+    int offset = 0;
+    while (offset < fileList.size() && static_cast<quint8>(fileList[offset]) != 0) {
+        if (offset + entryHeaderSize > fileList.size()) {
+            if (errorMessage) *errorMessage = QStringLiteral("Fbinst file-list entry header is truncated.");
+            return false;
+        }
+        const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
+        const quint32 fileStart = readLe32(fileList, offset + 2);
+        const quint32 fileSize = readLe32(fileList, offset + 6);
+        if ((areaType != 0 && areaType != 1) || fileSize == 0) {
+            if (errorMessage) *errorMessage = QStringLiteral("Fbinst file-list entry has an invalid area type or zero size.");
+            return false;
+        }
+        const quint64 sectorsUsed = areaType == 0 ? (quint64(fileSize) + 509ULL) / 510ULL : (quint64(fileSize) + 511ULL) / 512ULL;
+        const quint64 fileEnd = quint64(fileStart) + sectorsUsed;
+        const bool rangeValid = areaType == 0
+            ? quint64(fileStart) >= primaryDataStart && fileEnd <= primarySize
+            : quint64(fileStart) >= extendedStart && fileEnd <= extendedEnd;
+        if (!rangeValid) {
+            if (errorMessage) *errorMessage = QStringLiteral("Fbinst file-list entry points outside its declared data area.");
+            return false;
+        }
+        offset += entryHeaderSize;
+        const int nameStart = offset;
+        while (offset < fileList.size() && fileList[offset] != '\0') ++offset;
+        if (offset == nameStart || offset >= fileList.size()) {
+            if (errorMessage) *errorMessage = QStringLiteral("Fbinst file-list entry has an empty or unterminated file name.");
+            return false;
+        }
+        ++offset;
+    }
+    return true;
+}
+
+ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeFbinstStructure(quint64 baseLba) const
+{
+    StructureProbe probe;
+    if (!m_reader || !m_reader->isOpen()) {
+        probe.reason = QStringLiteral("Image reader is not open.");
+        return probe;
+    }
+    QString readError;
+    const QByteArray subMbr = readBytes(*m_reader, SectorSize * (baseLba + 64ULL), SectorSize * 4ULL, &readError);
+    if (subMbr.size() != SectorSize * 4) {
+        probe.reason = readError.isEmpty() ? QStringLiteral("Fbinst Sub-MBR could not be read.") : readError;
+        return probe;
+    }
+    const quint16 version = readLe16(subMbr, 4);
+    const FbinstHeader header{readLe16(subMbr, 6), readLe16(subMbr, 8)};
+    const quint32 primarySize = readLe16(subMbr, 10);
+    const quint32 extendedSize = readLe32(subMbr, 12);
+    const quint8 major = static_cast<quint8>(version & 0x00FF);
+    const quint8 minor = static_cast<quint8>((version >> 8) & 0x00FF);
+    const quint64 imageSectors = m_reader->size() / SectorSize;
+    const quint64 totalArea = quint64(primarySize) + extendedSize;
+    probe.metadataChain = major > 0 && major <= 9 && minor <= 99
+        && header.listSize > 0 && header.listUsed <= header.listSize
+        && primarySize >= 68ULL + header.listSize
+        && baseLba < imageSectors && totalArea > 0 && totalArea <= imageSectors - baseLba;
+    if (!probe.metadataChain) {
+        probe.reason = QStringLiteral("Fbinst Sub-MBR/version/list-size/area-boundary chain failed.");
+        return probe;
+    }
+    probe.filesystemChain = validateFbinstFileList(*m_reader, baseLba, version, header, primarySize, extendedSize, &readError);
+    probe.reason = probe.filesystemChain
+        ? QStringLiteral("Fbinst Sub-MBR and file-list/area-layout chains passed.")
+        : QStringLiteral("Fbinst Sub-MBR passed, but the file-list/area-layout chain failed: %1").arg(readError);
+    return probe;
+}
+
+ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeCandidate(const CandidateEvidence &candidate) const
+{
+    return candidate.tool == CandidateTool::Bootice
+        ? probeBooticeStructure(candidate.baseLba)
+        : probeFbinstStructure(candidate.baseLba);
+}
+
+bool ShowcaseAnalyzer::persistCandidateEvidence(QSqlDatabase &partitionDb, const CandidateEvidence &evidence, qint64 *candidateId, QString *errorMessage) const
+{
+    QSqlQuery query(partitionDb);
+    const QString detectionMode = evidence.structuralAnchor == QStringLiteral("None")
+        ? QStringLiteral("SignatureCandidate")
+        : evidence.signatureEvidence == QStringLiteral("Absent")
+            ? QStringLiteral("StructureOnly")
+            : QStringLiteral("SignatureAndStructure");
+    query.prepare(QStringLiteral(
+        "INSERT INTO HiddenAreaCandidates(Tool, Base_LBA, Signature_Run, Signature_Lead_Gap, Counter_Run, Distance_Run, AA55_Run, Normal_Partition_Run, Detection_Mode, Signature_Evidence, Structural_Anchor, Topology_Status, Metadata_Chain, Filesystem_Chain, Structure_Status, Final_Status, Reason) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    query.addBindValue(candidateToolName(evidence.tool));
+    query.addBindValue(evidence.baseLba);
+    query.addBindValue(evidence.signatureRun);
+    query.addBindValue(evidence.signatureLeadGap);
+    query.addBindValue(evidence.counterRun);
+    query.addBindValue(evidence.distanceRun);
+    query.addBindValue(evidence.aa55Run);
+    query.addBindValue(evidence.normalPartitionRun);
+    query.addBindValue(detectionMode);
+    query.addBindValue(evidence.signatureEvidence);
+    query.addBindValue(evidence.structuralAnchor);
+    query.addBindValue(evidence.topologyStatus);
+    query.addBindValue(QStringLiteral("NotEvaluated"));
+    query.addBindValue(QStringLiteral("NotEvaluated"));
+    query.addBindValue(QStringLiteral("NotEvaluated"));
+    query.addBindValue(evidence.topologyStatus);
+    query.addBindValue(evidence.reason);
+    if (!execQuery(query, errorMessage)) {
+        return false;
+    }
+    if (candidateId) {
+        *candidateId = query.lastInsertId().toLongLong();
+    }
+    return true;
+}
+
+bool ShowcaseAnalyzer::updateCandidateStatus(QSqlDatabase &partitionDb, qint64 candidateId, const QString &status, const StructureProbe &probe, const QString &reason, QString *errorMessage) const
+{
+    QSqlQuery query(partitionDb);
+    query.prepare(QStringLiteral("UPDATE HiddenAreaCandidates SET Metadata_Chain = ?, Filesystem_Chain = ?, Structure_Status = ?, Final_Status = ?, Reason = ? WHERE Candidate_ID = ?"));
+    query.addBindValue(probe.metadataChain ? QStringLiteral("Passed") : QStringLiteral("Failed"));
+    query.addBindValue(probe.filesystemChain ? QStringLiteral("Passed") : QStringLiteral("Failed"));
+    query.addBindValue(status == QStringLiteral("Confirmed") ? QStringLiteral("Passed")
+        : status == QStringLiteral("Rejected") ? QStringLiteral("Failed")
+        : QStringLiteral("Partial"));
+    query.addBindValue(status);
+    query.addBindValue(reason);
+    query.addBindValue(candidateId);
+    return execQuery(query, errorMessage);
+}
+
+bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QSqlDatabase &fbinstDb, QString *errorMessage)
+{
     const QByteArray mbr = readBytes(*m_reader, 0, SectorSize, errorMessage);
     if (mbr.size() != SectorSize) {
         return false;
     }
-
-    const quint16 mbrBootSignature = readLe16(mbr, 510);
-    const QString bootSignature = QStringLiteral("0x%1").arg(mbrBootSignature, 4, 16, QLatin1Char('0'));
-    if (!recordSummary(partitionDb, QStringLiteral("mbr_signature"), bootSignature, errorMessage)) {
+    if (!recordSummary(partitionDb, QStringLiteral("mbr_signature"), QStringLiteral("0x%1").arg(readLe16(mbr, 510), 4, 16, QLatin1Char('0')), errorMessage)) {
         return false;
     }
 
-    auto rejectCandidate = [&](const QString &candidate, const QString &reason) -> bool {
-        reportProgress(90, QStringLiteral("Recording suspicious hidden-area signature finding..."));
-        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Suspicious %1 Signature").arg(candidate), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), QStringLiteral("Rejected: %1").arg(reason), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Failed"), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("verification_failure_reason"), reason, errorMessage);
+    const QVector<CandidateEvidence> signatureCandidates = scanRepeatedSignatureCandidates(errorMessage);
+    if (errorMessage && !errorMessage->isEmpty()) {
+        return false;
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("repeated_signature_candidates"), QString::number(signatureCandidates.size()), errorMessage)) {
+        return false;
+    }
+
+    const QVector<CandidateEvidence> structuralCandidates = scanStructuralCandidates(errorMessage);
+    if (errorMessage && !errorMessage->isEmpty()) {
+        return false;
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("structural_candidates"), QString::number(structuralCandidates.size()), errorMessage)) {
+        return false;
+    }
+
+    QMap<QString, CandidateEvidence> mergedCandidates;
+    const auto candidateKey = [](const CandidateEvidence &candidate) {
+        return QStringLiteral("%1:%2").arg(static_cast<int>(candidate.tool)).arg(candidate.baseLba);
     };
+    for (const CandidateEvidence &candidate : signatureCandidates) {
+        mergedCandidates.insert(candidateKey(candidate), candidate);
+    }
+    for (const CandidateEvidence &candidate : structuralCandidates) {
+        const QString key = candidateKey(candidate);
+        if (mergedCandidates.contains(key)) {
+            CandidateEvidence merged = mergedCandidates.value(key);
+            merged.structuralAnchor = candidate.structuralAnchor;
+            mergedCandidates.insert(key, merged);
+        } else {
+            mergedCandidates.insert(key, candidate);
+        }
+    }
+    QVector<CandidateEvidence> candidates;
+    candidates.reserve(mergedCandidates.size());
+    for (auto it = mergedCandidates.cbegin(); it != mergedCandidates.cend(); ++it) {
+        candidates.append(it.value());
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("merged_hidden_area_candidates"), QString::number(candidates.size()), errorMessage)) {
+        return false;
+    }
 
-    if (mbr.mid(71, 4) == QByteArrayLiteral("-ELM")) {
-        if (!recordSummary(partitionDb, QStringLiteral("candidate_signature"), QStringLiteral("Bootice/EasyBoot -ELM at sector 0 offset 71"), errorMessage)) {
+    bool hasAnalystCandidate = false;
+    QString analystReason;
+    QStringList confirmedNames;
+    for (const CandidateEvidence &candidate : candidates) {
+        qint64 candidateId = -1;
+        if (!persistCandidateEvidence(partitionDb, candidate, &candidateId, errorMessage)) {
             return false;
         }
-        if (mbrBootSignature != 0xAA55) {
-            return rejectCandidate(QStringLiteral("Bootice/EasyBoot"), QStringLiteral("MBR boot signature is %1, expected 0xaa55").arg(bootSignature));
+        const bool structuralCandidate = candidate.structuralAnchor != QStringLiteral("None");
+        if (!structuralCandidate && candidate.topologyStatus == QStringLiteral("WeakCandidate")) {
+            continue;
         }
 
-        reportProgress(75, QStringLiteral("Parsing Bootice or EasyBoot structures..."));
-        QString validationError;
-        if (!analyzeUltraIso(partitionDb, booticeDb, &validationError)) {
-            return rejectCandidate(QStringLiteral("Bootice/EasyBoot"), validationError.isEmpty() ? QStringLiteral("Bootice follow-up structure validation failed") : validationError);
+        const StructureProbe probe = probeCandidate(candidate);
+        if (!probe.metadataChain || !probe.filesystemChain) {
+            QString status = structuralCandidate || isStrongCandidate(candidate)
+                ? QStringLiteral("Rejected")
+                : candidate.topologyStatus;
+            QString reason = probe.reason;
+            if (candidate.signatureRun >= 2 && candidate.signatureRun < MinimumSignatureRunSectors) {
+                status = QStringLiteral("Suspected");
+                reason = QStringLiteral("Partial repeated signature with surviving topology, but a required structure chain is destroyed: %1").arg(probe.reason);
+            }
+            if (!updateCandidateStatus(partitionDb, candidateId, status, probe, reason, errorMessage)) {
+                return false;
+            }
+            if (!hasAnalystCandidate && status == QStringLiteral("Suspected")) {
+                hasAnalystCandidate = true;
+                analystReason = reason;
+            }
+            continue;
         }
-        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Confirmed Bootice/EasyBoot"), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), QStringLiteral("Confirmed: sector 96/99 metadata and Bootice filesystem validated"), errorMessage)
+
+        QString validationError;
+        const bool valid = candidate.tool == CandidateTool::Bootice
+            ? analyzeUltraIso(candidate.baseLba, partitionDb, booticeDb, &validationError)
+            : analyzeFbinst(candidate.baseLba, partitionDb, fbinstDb, &validationError);
+        if (!valid) {
+            const QString reason = validationError.isEmpty() ? QStringLiteral("Tool-specific structure validation failed.") : validationError;
+            if (!updateCandidateStatus(partitionDb, candidateId, QStringLiteral("Rejected"), probe, reason, errorMessage)) {
+                return false;
+            }
+            continue;
+        }
+
+        const QString name = candidateToolName(candidate.tool);
+        const bool confirmedBySignature = isStrongCandidate(candidate);
+        const QString status = QStringLiteral("Confirmed");
+        const QString validation = confirmedBySignature && candidate.tool == CandidateTool::Bootice
+            ? QStringLiteral("64-sector -ELM coverage, normal MBR partition entries, VBR window 0x3F..0x5F, sector 64 MBR, full sector 96/249 partition-entry consistency, and FAT32 structures validated.")
+            : confirmedBySignature
+                ? QStringLiteral("64-sector FBBF coverage, sector 64 Sub-MBR, file-list metadata, and area layout validated.")
+                : QStringLiteral("Signature evidence is absent or insufficient; independent metadata and filesystem structure chains validated.");
+        if (!updateCandidateStatus(partitionDb, candidateId, status, probe, validation, errorMessage)) {
+            return false;
+        }
+        confirmedNames.append(QStringLiteral("%1 at LBA %2 (%3)").arg(name).arg(candidate.baseLba).arg(status));
+    }
+
+    if (!confirmedNames.isEmpty()) {
+        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Confirmed %1 hidden area(s)").arg(confirmedNames.size()), errorMessage)
+            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), confirmedNames.join(QStringLiteral("; ")), errorMessage)
             && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Passed"), errorMessage);
     }
 
-    if (mbr.mid(436, 4) == QByteArrayLiteral("FBBF")) {
-        if (!recordSummary(partitionDb, QStringLiteral("candidate_signature"), QStringLiteral("Fbinst FBBF at sector 0 offset 436"), errorMessage)) {
-            return false;
-        }
-        if (mbrBootSignature != 0xAA55) {
-            return rejectCandidate(QStringLiteral("Fbinst"), QStringLiteral("MBR boot signature is %1, expected 0xaa55").arg(bootSignature));
-        }
-
-        reportProgress(75, QStringLiteral("Parsing Fbinst structures..."));
-        QString validationError;
-        if (!analyzeFbinst(partitionDb, fbinstDb, &validationError)) {
-            return rejectCandidate(QStringLiteral("Fbinst"), validationError.isEmpty() ? QStringLiteral("Fbinst follow-up structure validation failed") : validationError);
-        }
-        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Confirmed Fbinst"), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), QStringLiteral("Confirmed: SubMBR, file-list metadata, and sector layout validated"), errorMessage)
-            && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Passed"), errorMessage);
+    reportProgress(90, QStringLiteral("Recording repeated-signature detection outcome..."));
+    if (hasAnalystCandidate) {
+        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Candidate requires analyst review"), errorMessage)
+            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), analystReason, errorMessage)
+            && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Needs analyst review"), errorMessage);
     }
-
-    reportProgress(90, QStringLiteral("Recording standard MBR findings..."));
-    return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("Standard MBR"), errorMessage)
+    return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"), QStringLiteral("No confirmed hidden area"), errorMessage)
         && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Not applicable"), errorMessage);
 }
 
-bool ShowcaseAnalyzer::analyzeUltraIso(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QString *errorMessage)
+bool ShowcaseAnalyzer::analyzeUltraIso(quint64 baseLba, QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QString *errorMessage)
 {
     Q_UNUSED(partitionDb)
 
@@ -699,26 +1337,27 @@ bool ShowcaseAnalyzer::analyzeUltraIso(QSqlDatabase &partitionDb, QSqlDatabase &
         return false;
     }
 
-    const QByteArray booticeSector = readBytes(*m_reader, SectorSize * 96ULL, SectorSize, errorMessage);
+    const QByteArray booticeSector = readBytes(*m_reader, SectorSize * (baseLba + 96ULL), SectorSize, errorMessage);
     if (booticeSector.size() != SectorSize) {
         return false;
     }
 
-    const quint8 partitionType = static_cast<quint8>(booticeSector[498]);
-    const quint32 startLba = readLe32(booticeSector, 502);
-    const quint32 sectorCount = readLe32(booticeSector, 506);
+    const quint8 partitionType = static_cast<quint8>(booticeSector[BooticePartitionEntryOffset + 4]);
+    const quint32 relativeStartLba = readLe32(booticeSector, BooticePartitionEntryOffset + 8);
+    const quint32 sectorCount = readLe32(booticeSector, BooticePartitionEntryOffset + 12);
+    const quint64 startLba = baseLba + quint64(relativeStartLba);
     const quint64 size = quint64(sectorCount) * SectorSize;
     const quint64 imageSectors = m_reader->size() / SectorSize;
-    if (partitionType == 0 || startLba == 0 || sectorCount == 0) {
+    if (partitionType == 0 || relativeStartLba == 0 || sectorCount == 0) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Bootice sector 96 partition metadata is empty or invalid.");
         }
         return false;
     }
-    if (imageSectors > 0 && (quint64(startLba) >= imageSectors || quint64(startLba) + quint64(sectorCount) > imageSectors)) {
+    if (imageSectors > 0 && (startLba >= imageSectors || startLba + quint64(sectorCount) > imageSectors)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Bootice partition range is outside the evidence image: start LBA %1, sectors %2, image sectors %3.")
-                .arg(startLba)
+                .arg(relativeStartLba)
                 .arg(sectorCount)
                 .arg(imageSectors);
         }
@@ -737,21 +1376,29 @@ bool ShowcaseAnalyzer::analyzeUltraIso(QSqlDatabase &partitionDb, QSqlDatabase &
     }
 
     reportProgress(82, QStringLiteral("Reading Bootice signature sectors..."));
-    const QByteArray easyBootSector = readBytes(*m_reader, SectorSize * 99ULL, SectorSize, errorMessage);
+    const QByteArray easyBootSector = readBytes(*m_reader, SectorSize * (baseLba + BooticeMarkerSector), SectorSize, errorMessage);
     if (easyBootSector.size() != SectorSize) {
         return false;
     }
 
     const QString booticeSignature = formatSignatureBytes(easyBootSector.mid(71, 4));
     const QString easyBootSignature = formatSignatureBytes(easyBootSector.mid(480, 4));
-    if (easyBootSector.mid(71, 4) != QByteArrayLiteral("-ELM") && easyBootSector.mid(480, 4) != QByteArrayLiteral("-ELC")) {
+
+    const QByteArray duplicateSector = readBytes(*m_reader, SectorSize * (baseLba + 249ULL), SectorSize, errorMessage);
+    if (duplicateSector.size() != SectorSize) {
+        return false;
+    }
+    if (!booticePartitionEntriesMatch(booticeSector, duplicateSector)) {
         if (errorMessage) {
-            *errorMessage = QStringLiteral("Bootice sector 99 does not contain expected -ELM or -ELC follow-up signature.");
+            *errorMessage = QStringLiteral("Bootice sector 249 full partition entry does not match sector 96.");
         }
         return false;
     }
     const bool easyBootPresent = easyBootSector.mid(480, 4) == QByteArrayLiteral("-ELC");
-    const QString classification = easyBootPresent ? QStringLiteral("EasyBoot(Deep_Hidden)") : QStringLiteral("Bootice(Deep_Hidden)");
+    const bool booticeMarkerPresent = easyBootSector.mid(71, 4) == QByteArrayLiteral("-ELM");
+    const QString classification = easyBootPresent ? QStringLiteral("EasyBoot(Deep_Hidden)")
+        : booticeMarkerPresent ? QStringLiteral("Bootice(Deep_Hidden)")
+        : QStringLiteral("Bootice/EasyBoot(Structural_Hidden)");
 
     QSqlQuery sigInsert(booticeDb);
     sigInsert.prepare(QStringLiteral("INSERT INTO Bootice_Signatures(Bootice_Signature, EasyBoot_Signature, Classification) VALUES(?, ?, ?)"));
@@ -771,7 +1418,7 @@ bool ShowcaseAnalyzer::analyzeUltraIso(QSqlDatabase &partitionDb, QSqlDatabase &
     return enumerateBooticeRoot(startLba, booticeDb, errorMessage);
 }
 
-void ShowcaseAnalyzer::recordPrimaryAreaSectors(quint32 start, quint32 fileSize)
+void ShowcaseAnalyzer::recordPrimaryAreaSectors(quint64 start, quint32 fileSize)
 {
     const quint32 sectorCount = fileSize > 510 ? quint32((fileSize + 509) / 510) : 1;
     for (quint32 i = 0; i < sectorCount; ++i) {
@@ -779,7 +1426,7 @@ void ShowcaseAnalyzer::recordPrimaryAreaSectors(quint32 start, quint32 fileSize)
     }
 }
 
-void ShowcaseAnalyzer::recordExtendedAreaSectors(quint32 start, quint32 fileSize)
+void ShowcaseAnalyzer::recordExtendedAreaSectors(quint64 start, quint32 fileSize)
 {
     const quint32 sectorCount = qMax<quint32>(1, quint32((fileSize + (SectorSize - 1)) / SectorSize));
     for (quint32 i = 0; i < sectorCount; ++i) {
@@ -787,7 +1434,7 @@ void ShowcaseAnalyzer::recordExtendedAreaSectors(quint32 start, quint32 fileSize
     }
 }
 
-bool ShowcaseAnalyzer::persistRemainingSectors(QSqlDatabase &fbinstDb, const QVector<quint32> &sectors, const QString &areaType, quint64 areaStart, quint64 areaEnd, QString *errorMessage)
+bool ShowcaseAnalyzer::persistRemainingSectors(QSqlDatabase &fbinstDb, const QVector<quint64> &sectors, const QString &areaType, quint64 areaStart, quint64 areaEnd, QString *errorMessage)
 {
     if (areaEnd < areaStart) {
         return true;
@@ -836,7 +1483,7 @@ bool ShowcaseAnalyzer::persistRemainingSectors(QSqlDatabase &fbinstDb, const QVe
     return flushBatch();
 }
 
-bool ShowcaseAnalyzer::persistFbinstSectors(QSqlDatabase &fbinstDb, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage)
+bool ShowcaseAnalyzer::persistFbinstSectors(QSqlDatabase &fbinstDb, quint64 baseLba, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage)
 {
     auto rollbackWithError = [&](const QString &message) -> bool {
         if (fbinstDb.isOpen()) {
@@ -857,14 +1504,14 @@ bool ShowcaseAnalyzer::persistFbinstSectors(QSqlDatabase &fbinstDb, const Fbinst
 
     const quint64 primaryDataStart = 68ULL + quint64(header.listSize);
     const quint64 primarySectorCount = quint64(primarySize);
-    const quint64 primaryStart = qMin(primaryDataStart, primarySectorCount);
-    const quint64 primaryEnd = primarySectorCount == 0 ? 0 : primarySectorCount - 1;
-    const quint64 extendedStart = primarySectorCount;
+    const quint64 primaryStart = baseLba + qMin(primaryDataStart, primarySectorCount);
+    const quint64 primaryEnd = primarySectorCount == 0 ? baseLba : baseLba + primarySectorCount - 1;
+    const quint64 extendedStart = baseLba + primarySectorCount;
     const quint64 extendedSectorCount = quint64(extendedSize);
     const quint64 extendedEnd = extendedSectorCount == 0 ? extendedStart - 1 : extendedStart + extendedSectorCount - 1;
 
-    auto persistArea = [&](const QVector<quint32> &sectors, const QString &areaType, quint64 areaStart, quint64 areaEnd, int progressValue, const QString &progressMessage) -> bool {
-        QVector<quint32> unique = sectors;
+    auto persistArea = [&](const QVector<quint64> &sectors, const QString &areaType, quint64 areaStart, quint64 areaEnd, int progressValue, const QString &progressMessage) -> bool {
+        QVector<quint64> unique = sectors;
         std::sort(unique.begin(), unique.end());
         unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
 
@@ -894,7 +1541,7 @@ bool ShowcaseAnalyzer::persistFbinstSectors(QSqlDatabase &fbinstDb, const Fbinst
                 return true;
             };
 
-            for (quint32 sector : unique) {
+            for (quint64 sector : unique) {
                 areaTypes.append(areaType);
                 sectorNumbers.append(sector);
                 if (sectorNumbers.size() >= BatchSize && !flushBatch()) {
@@ -928,9 +1575,12 @@ bool ShowcaseAnalyzer::persistFbinstSectors(QSqlDatabase &fbinstDb, const Fbinst
     return true;
 }
 
-bool ShowcaseAnalyzer::analyzeFbinst(QSqlDatabase &partitionDb, QSqlDatabase &fbinstDb, QString *errorMessage)
+bool ShowcaseAnalyzer::analyzeFbinst(quint64 baseLba, QSqlDatabase &partitionDb, QSqlDatabase &fbinstDb, QString *errorMessage)
 {
     Q_UNUSED(partitionDb)
+
+    m_primarySectors.clear();
+    m_extendedSectors.clear();
 
     if (!m_reader || !m_reader->isOpen()) {
         if (errorMessage) {
@@ -939,7 +1589,7 @@ bool ShowcaseAnalyzer::analyzeFbinst(QSqlDatabase &partitionDb, QSqlDatabase &fb
         return false;
     }
 
-    const QByteArray subMbr = readBytes(*m_reader, SectorSize * 64ULL, SectorSize * 4ULL, errorMessage);
+    const QByteArray subMbr = readBytes(*m_reader, SectorSize * (baseLba + 64ULL), SectorSize * 4ULL, errorMessage);
     if (subMbr.size() != SectorSize * 4) {
         return false;
     }
@@ -979,13 +1629,16 @@ bool ShowcaseAnalyzer::analyzeFbinst(QSqlDatabase &partitionDb, QSqlDatabase &fb
         }
         return false;
     }
-    if (totalFbinstSectors == 0 || (imageSectors > 0 && totalFbinstSectors > imageSectors)) {
+    if (totalFbinstSectors == 0 || (imageSectors > 0 && (baseLba >= imageSectors || totalFbinstSectors > imageSectors - baseLba))) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Fbinst declared area exceeds the evidence image: Primary_Size=%1, Extended_Size=%2, image sectors=%3.")
                 .arg(primarySize)
                 .arg(extendedSize)
-                .arg(imageSectors);
+                .arg(imageSectors - baseLba);
         }
+        return false;
+    }
+    if (!validateFbinstFileList(*m_reader, baseLba, fbinstVersion, header, primarySize, extendedSize, errorMessage)) {
         return false;
     }
 
@@ -1001,21 +1654,21 @@ bool ShowcaseAnalyzer::analyzeFbinst(QSqlDatabase &partitionDb, QSqlDatabase &fb
     }
 
     reportProgress(84, QStringLiteral("Parsing Fbinst file list..."));
-    if (!analyzeFbinstFileList(*m_reader, fbinstVersion, header, fbinstDb, errorMessage)) {
+    if (!analyzeFbinstFileList(*m_reader, baseLba, fbinstVersion, header, fbinstDb, errorMessage)) {
         return false;
     }
 
     reportProgress(94, QStringLiteral("Recording Fbinst sector coverage..."));
-    return persistFbinstSectors(fbinstDb, header, primarySize, extendedSize, errorMessage);
+    return persistFbinstSectors(fbinstDb, baseLba, header, primarySize, extendedSize, errorMessage);
 }
 
-bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint16 fbinstVersion, const FbinstHeader &header, QSqlDatabase &fbinstDb, QString *errorMessage)
+bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint64 baseLba, quint16 fbinstVersion, const FbinstHeader &header, QSqlDatabase &fbinstDb, QString *errorMessage)
 {
     if (header.listUsed == 0) {
         return true;
     }
 
-    const QByteArray fileListSectors = readBytes(reader, SectorSize * 68ULL, SectorSize * quint64(header.listUsed), errorMessage);
+    const QByteArray fileListSectors = readBytes(reader, SectorSize * (baseLba + 68ULL), SectorSize * quint64(header.listUsed), errorMessage);
     if (fileListSectors.isEmpty()) {
         return false;
     }
@@ -1086,8 +1739,9 @@ bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint16 fbinst
         insert.prepare(QStringLiteral("INSERT INTO Fbinst_List(File_Names, Type_Of_DataArea, File_Start_Sector, File_Start_Offset, File_Size, Modified_Time) VALUES(?, ?, ?, ?, ?, ?)"));
         insert.addBindValue(QString::fromLatin1(nameBytes));
         insert.addBindValue(dataAreaToString(areaType));
-        insert.addBindValue(formatHexDecimal(fileStart, 8));
-        insert.addBindValue(formatHexDecimal(quint64(fileStart) * SectorSize, 8));
+        const quint64 absoluteFileStart = baseLba + quint64(fileStart);
+        insert.addBindValue(formatHexDecimal(absoluteFileStart, 8));
+        insert.addBindValue(formatHexDecimal(absoluteFileStart * SectorSize, 8));
         insert.addBindValue(formatHexDecimal(fileSize, 8));
         insert.addBindValue(formatUnixTime(modifiedTime));
         if (!execQuery(insert, errorMessage)) {
@@ -1095,9 +1749,9 @@ bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint16 fbinst
         }
 
         if (areaType == 0) {
-            recordPrimaryAreaSectors(fileStart, fileSize);
+            recordPrimaryAreaSectors(absoluteFileStart, fileSize);
         } else if (areaType == 1) {
-            recordExtendedAreaSectors(fileStart, fileSize);
+            recordExtendedAreaSectors(absoluteFileStart, fileSize);
         }
     }
 

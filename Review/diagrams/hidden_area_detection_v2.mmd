@@ -1,0 +1,29 @@
+flowchart LR
+    Start([Read-only evidence]) --> Scan[Inspect sectors 0 to 64<br/>for repeated FBBF / -ELM evidence]
+    Scan --> Family{Candidate family}
+
+    Family -- FbinstTool --> Fbinst[Sector 64 Sub-MBR<br/>File_List and area layout]
+    Family -- Bootice --> Bootice[Inspect through sector 96<br/>VBR window 63-95: Reserved to FAT<br/>metadata groups: 96-98, 249-251<br/>sector 99 marker and FAT32]
+    Family -- None --> Fallback[Full-image signature<br/>and structure scan]
+
+    Fbinst --> Validate[Validate structure]
+    Bootice --> Validate
+    Fallback --> Validate
+    Validate --> Valid{Validation passed?}
+    Valid -- Yes --> Parse[Deep parse and record]
+    Parse --> Strong{Repeated topology strong?}
+    Strong -- Yes --> Confirmed([Confirmed])
+    Strong -- No --> Structural([ConfirmedStructural])
+    Valid -- Partial --> Suspected([Suspected / WipedOrDestroyed])
+    Valid -- No --> Rejected([Rejected])
+
+    classDef process fill:#ffffff,stroke:#1f2937,stroke-width:2px,color:#111827;
+    classDef decision fill:#f0fdfa,stroke:#0f766e,stroke-width:2px,color:#111827;
+    classDef confirmed fill:#f0fdf4,stroke:#15803d,stroke-width:3px,color:#111827;
+    classDef warning fill:#fffbeb,stroke:#b45309,stroke-width:2px,color:#111827;
+    classDef rejected fill:#fef2f2,stroke:#b91c1c,stroke-width:2px,color:#111827;
+    class Scan,Fbinst,Bootice,Fallback,Validate,Parse process;
+    class Family,Valid,Strong decision;
+    class Confirmed,Structural confirmed;
+    class Suspected warning;
+    class Rejected rejected;
