@@ -17,4 +17,3 @@
   <ItemGroup><ClInclude Include="src\benchmarkrecorder.h" /><ClInclude Include="src\booticecarvingworker.h" /><ClInclude Include="src\fbinstcarvingworker.h" /><ClInclude Include="src\imagereader.h" /><ClInclude Include="src\rawdevice.h" /><ClInclude Include="src\signaturecarver.h" /><ClInclude Include="src\showcaseanalyzer.h" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
-
