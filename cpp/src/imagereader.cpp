@@ -102,11 +102,13 @@ public:
 
     QByteArray read(quint64 offset, quint64 size, QString *errorMessage) override
     {
+        m_lastReadFailure = ReadFailure::None;
         if (size == 0) {
             return {};
         }
 
         if (!m_file.seek(offset)) {
+            m_lastReadFailure = ReadFailure::Io;
             if (errorMessage) {
                 *errorMessage = QStringLiteral("Seek failed at offset %1 for %2").arg(offset).arg(m_sourcePath);
             }
@@ -123,6 +125,11 @@ public:
             return data;
         }
 
+        // A regular file that simply ends before the requested range is a range problem; anything
+        // else (including a physical device) is an I/O failure.
+        const bool beyondEnd = !isPhysicalDrivePath(m_sourcePath) && m_file.size() >= 0
+            && (offset > quint64(m_file.size()) || size > quint64(m_file.size()) - offset);
+        m_lastReadFailure = beyondEnd ? ReadFailure::OutOfRange : ReadFailure::Io;
         if (errorMessage) {
             *errorMessage = QStringLiteral("Read failed at offset %1 for %2").arg(offset).arg(m_sourcePath);
         }
@@ -302,11 +309,13 @@ public:
 
     QByteArray read(quint64 offset, quint64 size, QString *errorMessage) override
     {
+        m_lastReadFailure = ReadFailure::None;
         if (size == 0) {
             return {};
         }
 
         if (!m_handle) {
+            m_lastReadFailure = ReadFailure::OutOfRange;
             if (errorMessage) {
                 *errorMessage = QStringLiteral("E01 image reader is not open.");
             }
@@ -314,6 +323,7 @@ public:
         }
 
         if (offset > m_mediaSize || size > m_mediaSize - offset) {
+            m_lastReadFailure = ReadFailure::OutOfRange;
             if (errorMessage) {
                 *errorMessage = QStringLiteral("E01 read range is outside logical media: offset %1, size %2, media %3.")
                     .arg(offset)
@@ -324,6 +334,7 @@ public:
         }
 
         if (size > quint64(std::numeric_limits<qsizetype>::max())) {
+            m_lastReadFailure = ReadFailure::OutOfRange;
             if (errorMessage) {
                 *errorMessage = QStringLiteral("E01 read request is too large for a single buffer: %1 bytes.").arg(size);
             }
@@ -340,6 +351,7 @@ public:
             &error);
 
         if (bytesRead < 0 || quint64(bytesRead) != size) {
+            m_lastReadFailure = ReadFailure::Io;
             if (errorMessage) {
                 *errorMessage = QStringLiteral("libewf read failed at offset %1 for %2. Requested %3 bytes, read %4 bytes. %5")
                     .arg(offset)
