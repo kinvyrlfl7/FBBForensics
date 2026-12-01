@@ -27,6 +27,8 @@ constexpr quint64 BooticeVbrWindowEnd = 0x5F;
 constexpr int BooticePartitionEntryOffset = 0x1EE;
 constexpr int BooticePartitionEntrySize = 16;
 constexpr int MbrPartitionEntryOffset = 0x1BE;
+// Fbinst's default file-list size (sectors), used only by the A5-class Sub-MBR recovery.
+constexpr quint16 FbinstDefaultListSize = 0x380;
 
 bool execQuery(QSqlQuery &query, QString *errorMessage)
 {
@@ -171,6 +173,96 @@ bool isFat32EndOfChain(quint32 entry)
 bool isFat32FreeCluster(const QByteArray &fat, quint32 cluster)
 {
     return fat32Entry(fat, cluster) == 0;
+}
+
+// --- FAT12/16 support for the Bootice hidden volume (2026-11-30) -------------------------
+// Bootice's Deep Hidden mode can format the hidden partition as FAT16 as well as FAT32.
+// The FAT type is decided by the BPB form: BPB_FATSz16 == 0 marks the FAT32 form, whose
+// root directory is a cluster chain; otherwise the volume is FAT12/16, whose root
+// directory is a fixed region after the FATs.  FAT32 handling is kept byte-for-byte as
+// before so that FAT32 results do not change.  FAT12 is reported as unsupported.
+
+quint32 fatEntry(const QByteArray &fat, quint32 cluster, int fatBits)
+{
+    if (fatBits != 16) {
+        return fat32Entry(fat, cluster);
+    }
+    const quint64 offset = quint64(cluster) * 2ULL;
+    if (offset + 2ULL > quint64(fat.size())) {
+        return 0xFFF8U;
+    }
+    const uchar *base = reinterpret_cast<const uchar *>(fat.constData() + qsizetype(offset));
+    return quint32(base[0]) | (quint32(base[1]) << 8);
+}
+
+bool isFatEndOfChain(quint32 entry, int fatBits)
+{
+    return fatBits == 16 ? entry >= 0xFFF8U : isFat32EndOfChain(entry);
+}
+
+struct FatGeometry
+{
+    int fatBits = 0;               // 32, 16, or 12 (12 = unsupported)
+    quint16 bytesPerSector = 0;
+    quint8 sectorsPerCluster = 0;
+    quint16 reservedSectors = 0;
+    quint8 fatCount = 0;
+    quint32 fatSize = 0;           // sectors per FAT
+    quint32 rootEntryCount = 0;    // FAT12/16 only
+    quint32 rootDirSectors = 0;    // FAT12/16 only
+    quint32 rootCluster = 0;       // FAT32 only
+    quint64 totalSectors = 0;      // as recorded in the BPB (0 if absent)
+    quint64 effectiveTotal = 0;    // clipped to the containing range
+    quint64 dataStart = 0;         // relative to the volume start
+    quint64 clusterCount = 0;
+};
+
+quint16 fatLe16(const QByteArray &data, int offset)
+{
+    return quint16(quint8(data[offset])) | (quint16(quint8(data[offset + 1])) << 8);
+}
+
+quint32 fatLe32(const QByteArray &data, int offset)
+{
+    return quint32(quint8(data[offset])) | (quint32(quint8(data[offset + 1])) << 8)
+        | (quint32(quint8(data[offset + 2])) << 16) | (quint32(quint8(data[offset + 3])) << 24);
+}
+
+FatGeometry readFatGeometry(const QByteArray &bootSector, quint64 containerSectors)
+{
+    FatGeometry g;
+    if (bootSector.size() < 512) {
+        return g;
+    }
+    g.bytesPerSector = fatLe16(bootSector, 11);
+    g.sectorsPerCluster = static_cast<quint8>(bootSector[13]);
+    g.reservedSectors = fatLe16(bootSector, 14);
+    g.fatCount = static_cast<quint8>(bootSector[16]);
+    const quint16 rootEntries = fatLe16(bootSector, 17);
+    const quint16 totalSectors16 = fatLe16(bootSector, 19);
+    const quint16 fatSize16 = fatLe16(bootSector, 22);
+    const quint32 totalSectors32 = fatLe32(bootSector, 32);
+    g.totalSectors = totalSectors16 != 0 ? totalSectors16 : totalSectors32;
+    g.effectiveTotal = g.totalSectors == 0 ? containerSectors : qMin<quint64>(g.totalSectors, containerSectors);
+    if (fatSize16 == 0) {
+        // FAT32 form: identical to the original FAT32-only computation.
+        g.fatBits = 32;
+        g.fatSize = fatLe32(bootSector, 36);
+        g.rootCluster = fatLe32(bootSector, 44);
+        g.dataStart = quint64(g.reservedSectors) + quint64(g.fatCount) * g.fatSize;
+    } else {
+        g.fatSize = fatSize16;
+        g.rootEntryCount = rootEntries;
+        g.rootDirSectors = g.bytesPerSector != 0
+            ? quint32((quint64(rootEntries) * 32ULL + g.bytesPerSector - 1ULL) / g.bytesPerSector) : 0;
+        g.dataStart = quint64(g.reservedSectors) + quint64(g.fatCount) * g.fatSize + g.rootDirSectors;
+    }
+    g.clusterCount = g.dataStart < g.effectiveTotal && g.sectorsPerCluster != 0
+        ? (g.effectiveTotal - g.dataStart) / g.sectorsPerCluster : 0;
+    if (g.fatBits == 0) {
+        g.fatBits = g.clusterCount < 4085 ? 12 : 16;   // FAT type by cluster count (Microsoft FAT spec)
+    }
+    return g;
 }
 
 QString decodeFatShortName(const QByteArray &entry, bool deleted)
@@ -773,7 +865,72 @@ ShowcaseAnalyzer::CandidateEvidence ShowcaseAnalyzer::measureCandidate(Candidate
     return evidence;
 }
 
-QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanRepeatedSignatureCandidates(QString *errorMessage) const
+ShowcaseAnalyzer::ScanRanges ShowcaseAnalyzer::buildScanRanges() const
+{
+    ScanRanges ranges;
+    if (!m_reader || !m_reader->isOpen()) {
+        return ranges;
+    }
+    const quint64 totalSectors = m_reader->size() / SectorSize;
+    if (totalSectors == 0) {
+        return ranges;
+    }
+
+    // Without a usable partition table there is nothing to prioritise by, so fall
+    // back to the whole medium rather than scanning nothing.
+    QString readError;
+    const QByteArray mbr = readBytes(*m_reader, 0, SectorSize, &readError);
+    if (mbr.size() != int(SectorSize) || readLe16(mbr, 510) != 0xAA55) {
+        ranges.unallocated.append({0, totalSectors});
+        return ranges;
+    }
+
+    QVector<ScanRange> allocated;
+    for (int slot = 0; slot < 4; ++slot) {
+        const int offset = MbrPartitionEntryOffset + slot * 16;
+        const quint64 start = readLe32(mbr, offset + 8);
+        const quint64 count = readLe32(mbr, offset + 12);
+        if (count == 0 || start == 0 || start >= totalSectors || count > totalSectors - start) {
+            continue;
+        }
+        allocated.append({start, start + count});
+    }
+    std::sort(allocated.begin(), allocated.end(),
+        [](const ScanRange &left, const ScanRange &right) { return left.start < right.start; });
+
+    QVector<ScanRange> merged;
+    for (const ScanRange &range : allocated) {
+        if (merged.isEmpty() || range.start > merged.last().end) {
+            merged.append(range);
+        } else {
+            merged.last().end = qMax(merged.last().end, range.end);
+        }
+    }
+
+    // Sector 0 belongs to the unallocated sweep here.  An unallocated *dump*
+    // excludes it because it is the MBR, but the scan must see it: that is where
+    // the tools write their primary signature.
+    QVector<ScanRange> unallocated;
+    quint64 cursor = 0;
+    for (const ScanRange &range : merged) {
+        if (cursor < range.start) {
+            unallocated.append({cursor, range.start});
+        }
+        cursor = qMax(cursor, range.end);
+    }
+    if (cursor < totalSectors) {
+        unallocated.append({cursor, totalSectors});
+    }
+
+    ranges.unallocated = unallocated;
+    ranges.allocated = merged;
+    if (ranges.unallocated.isEmpty() && ranges.allocated.isEmpty()) {
+        ranges.unallocated.append({0, totalSectors});
+    }
+    return ranges;
+}
+
+QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanRepeatedSignatureCandidates(const QVector<ScanRange> &ranges, QString *errorMessage) const
 {
     QVector<CandidateEvidence> candidates;
     if (!m_reader || !m_reader->isOpen()) {
@@ -804,8 +961,14 @@ QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanRepeatedSigna
         return true;
     };
     int lastProgress = -1;
-    for (quint64 chunkLba = 0; chunkLba < totalSectors; chunkLba += ChunkBytes / SectorSize) {
-        const quint64 sectorsToRead = qMin(ChunkBytes / SectorSize, totalSectors - chunkLba);
+    quint64 plannedSectors = 0;
+    for (const ScanRange &range : ranges) {
+        plannedSectors += range.end - range.start;
+    }
+    quint64 scannedSectors = 0;
+    for (const ScanRange &range : ranges) {
+    for (quint64 chunkLba = range.start; chunkLba < range.end; chunkLba += ChunkBytes / SectorSize) {
+        const quint64 sectorsToRead = qMin(ChunkBytes / SectorSize, range.end - chunkLba);
         const QByteArray chunk = readBytes(*m_reader, chunkLba * SectorSize, sectorsToRead * SectorSize, errorMessage);
         if (quint64(chunk.size()) != sectorsToRead * SectorSize) {
             return {};
@@ -848,16 +1011,18 @@ QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanRepeatedSigna
             }
         }
 
-        const int progress = 62 + int((chunkLba + sectorsToRead) * 12ULL / qMax<quint64>(1, totalSectors));
+        scannedSectors += sectorsToRead;
+        const int progress = 62 + int(scannedSectors * 12ULL / qMax<quint64>(1, plannedSectors));
         if (progress != lastProgress) {
-            reportProgress(progress, QStringLiteral("Scanning sector-aligned chunks for repeated hidden-area signatures..."));
+            reportProgress(progress, QStringLiteral("Scanning MBR-unallocated ranges first, then allocated ranges, for repeated hidden-area signatures..."));
             lastProgress = progress;
         }
+    }
     }
     return candidates;
 }
 
-QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCandidates(QString *errorMessage) const
+QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCandidates(const QVector<ScanRange> &ranges, QString *errorMessage) const
 {
     QVector<CandidateEvidence> candidates;
     if (!m_reader || !m_reader->isOpen()) {
@@ -889,8 +1054,14 @@ QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCan
     };
 
     int lastProgress = -1;
-    for (quint64 chunkLba = 0; chunkLba < totalSectors; chunkLba += ChunkSectors) {
-        const quint64 baseSectors = qMin(ChunkSectors, totalSectors - chunkLba);
+    quint64 plannedSectors = 0;
+    for (const ScanRange &range : ranges) {
+        plannedSectors += range.end - range.start;
+    }
+    quint64 scannedSectors = 0;
+    for (const ScanRange &range : ranges) {
+    for (quint64 chunkLba = range.start; chunkLba < range.end; chunkLba += ChunkSectors) {
+        const quint64 baseSectors = qMin(ChunkSectors, range.end - chunkLba);
         const quint64 sectorsToRead = qMin(baseSectors + BooticeLookaheadSectors, totalSectors - chunkLba);
         const QByteArray chunk = readBytes(*m_reader, chunkLba * SectorSize, sectorsToRead * SectorSize, errorMessage);
         if (quint64(chunk.size()) != sectorsToRead * SectorSize) {
@@ -930,6 +1101,20 @@ QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCan
                     && totalArea > 0 && totalArea <= totalSectors - baseLba) {
                     append(CandidateTool::Fbinst, baseLba, QStringLiteral("FbinstSubMBR"),
                         QStringLiteral("Sector %1 is a plausible Fbinst Sub-MBR; base LBA was derived as sector - 64.").arg(lba));
+                } else if (read32(sector) == 4 && read32(sector + 12) != 0
+                    && listUsed >= 1 && listUsed <= FbinstDefaultListSize
+                    && firstFileListEntryPresent) {
+                    // A5-class path (2026-11-30): the Sub-MBR fields +4/+8/+0x0A are erased or
+                    // unusable, but +0 (4 sectors), +6 (file-list sectors), +0x0C (Extended size),
+                    // the MBR's normal partition start and the file list itself survive.  The cheap
+                    // filters above keep this to a handful of reads; the recovery itself is strict
+                    // (see recoverFbinstSubMbr) and rejects anything ambiguous.
+                    FbinstRecovery recovered;
+                    if (recoverFbinstSubMbr(baseLba, &recovered, nullptr)) {
+                        append(CandidateTool::Fbinst, baseLba, QStringLiteral("FbinstSubMBRRecovered"),
+                            QStringLiteral("Sector %1 is a Fbinst Sub-MBR whose erased fields were recovered from the surviving structure; base LBA was derived as sector - 64. %2")
+                                .arg(lba).arg(recovered.note));
+                    }
                 }
             }
 
@@ -950,15 +1135,34 @@ QVector<ShowcaseAnalyzer::CandidateEvidence> ShowcaseAnalyzer::scanStructuralCan
                 if (rangeValid && duplicateMatches) {
                     append(CandidateTool::Bootice, lba, QStringLiteral("BooticeMetadataGroups96_98_99_249_251"),
                         QStringLiteral("Bootice metadata groups +96..+98 and +249..+251 are present; the full 16-byte hidden-partition entries at +96/+249 match and FAT32 validation is pending."));
+                } else if (!duplicateMatches) {
+                    // A5-class path (2026-11-30): exactly one of the two entries is erased
+                    // (all 16 bytes zero) and the other is valid.  The survivor counts only if
+                    // the hidden VBR it points to carries HiddenSectors == start and
+                    // TotalSectors == size.  Two erased entries, or two different non-zero
+                    // entries, never reach this branch's acceptance (evaluateBooticeEntries rejects).
+                    const auto *entry96 = sector96 + BooticePartitionEntryOffset;
+                    const auto *entry249 = sector249 + BooticePartitionEntryOffset;
+                    const bool zero96 = std::all_of(entry96, entry96 + BooticePartitionEntrySize, [](uchar b) { return b == 0; });
+                    const bool zero249 = std::all_of(entry249, entry249 + BooticePartitionEntrySize, [](uchar b) { return b == 0; });
+                    if (zero96 != zero249) {
+                        const BooticeEntryEvidence evidence = evaluateBooticeEntries(entry96, entry249, lba, totalSectors);
+                        if (evidence.valid) {
+                            append(CandidateTool::Bootice, lba, QStringLiteral("BooticeMetadataSingleEntryCorroborated"),
+                                QStringLiteral("Bootice metadata: %1; FAT validation is pending.").arg(evidence.note));
+                        }
+                    }
                 }
             }
         }
 
-        const int progress = 74 + int((chunkLba + baseSectors) * 10ULL / qMax<quint64>(1, totalSectors));
+        scannedSectors += baseSectors;
+        const int progress = 74 + int(scannedSectors * 10ULL / qMax<quint64>(1, plannedSectors));
         if (progress != lastProgress) {
             reportProgress(progress, QStringLiteral("Scanning structural hidden-area anchors regardless of signature evidence..."));
             lastProgress = progress;
         }
+    }
     }
     return candidates;
 }
@@ -980,19 +1184,25 @@ ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeBooticeStructure(quint64
         return probe;
     }
 
-    const quint8 partitionType = static_cast<quint8>(sector96[BooticePartitionEntryOffset + 4]);
-    const quint32 relativeStartLba = readLe32(sector96, BooticePartitionEntryOffset + 8);
-    const quint32 sectorCount = readLe32(sector96, BooticePartitionEntryOffset + 12);
-    const quint64 startLba = baseLba + quint64(relativeStartLba);
     const quint64 imageSectors = m_reader->size() / SectorSize;
-    const bool duplicateMatches = booticePartitionEntriesMatch(sector96, sector249);
+    // Path (a), unchanged: the full 16-byte entries at +96 and +249 match and are in range.
+    // Path (b), A5-class (2026-11-30): exactly one entry is erased, the other is valid, and the
+    // hidden VBR it points to corroborates it (HiddenSectors == start, TotalSectors == size).
+    const BooticeEntryEvidence entries = evaluateBooticeEntries(
+        reinterpret_cast<const uchar *>(sector96.constData()) + BooticePartitionEntryOffset,
+        reinterpret_cast<const uchar *>(sector249.constData()) + BooticePartitionEntryOffset,
+        baseLba, imageSectors);
     const bool sector64Mbr = readLe16(sector64, 510) == 0xAA55;
-    const bool rangeValid = partitionType != 0 && relativeStartLba != 0 && sectorCount != 0
-        && startLba < imageSectors && quint64(sectorCount) <= imageSectors - startLba;
-    const bool metadataBaseChain = sector64Mbr && duplicateMatches && rangeValid;
+    const bool metadataBaseChain = sector64Mbr && entries.valid;
     if (!metadataBaseChain) {
         probe.reason = QStringLiteral("Bootice structural metadata chain failed: sector 64 MBR, full sector 96/249 partition-entry consistency, or hidden range is invalid.");
         return probe;
+    }
+    const quint32 relativeStartLba = entries.relativeStart;
+    const quint32 sectorCount = entries.sectorCount;
+    const quint64 startLba = baseLba + quint64(relativeStartLba);
+    if (entries.singleEntry) {
+        probe.recoveryNote = entries.note;
     }
 
     const QByteArray bootSector = readBytes(*m_reader, startLba * SectorSize, SectorSize, &readError);
@@ -1000,53 +1210,161 @@ ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeBooticeStructure(quint64
         probe.reason = readError.isEmpty() ? QStringLiteral("Bootice hidden FAT32 boot sector could not be read.") : readError;
         return probe;
     }
-    const quint16 bytesPerSector = readLe16(bootSector, 11);
-    const quint8 sectorsPerCluster = static_cast<quint8>(bootSector[13]);
-    const quint16 reservedSectors = readLe16(bootSector, 14);
-    const quint8 fatCount = static_cast<quint8>(bootSector[16]);
-    const quint32 totalSectors = readLe16(bootSector, 19) != 0 ? readLe16(bootSector, 19) : readLe32(bootSector, 32);
-    const quint32 fatSize = readLe16(bootSector, 22) != 0 ? readLe16(bootSector, 22) : readLe32(bootSector, 36);
-    const quint32 rootCluster = readLe32(bootSector, 44);
-    const quint64 dataStart = quint64(reservedSectors) + quint64(fatCount) * fatSize;
+    // FAT12/16 support (2026-11-30): geometry by BPB form; the FAT32 form is computed exactly as before.
+    const FatGeometry geometry = readFatGeometry(bootSector, sectorCount);
+    const quint16 bytesPerSector = geometry.bytesPerSector;
+    const quint8 sectorsPerCluster = geometry.sectorsPerCluster;
+    const quint16 reservedSectors = geometry.reservedSectors;
+    const quint8 fatCount = geometry.fatCount;
+    const quint32 fatSize = geometry.fatSize;
+    const quint32 rootCluster = geometry.rootCluster;
     const quint64 fatStartLba = startLba + reservedSectors;
-    const quint64 effectiveTotal = totalSectors == 0 ? sectorCount : qMin<quint64>(totalSectors, sectorCount);
-    const quint64 clusterCount = dataStart < effectiveTotal && sectorsPerCluster != 0
-        ? (effectiveTotal - dataStart) / sectorsPerCluster : 0;
+    const quint64 clusterCount = geometry.clusterCount;
+    const quint64 vbrWindowSectors = BooticeVbrWindowEnd - BooticeVbrWindowStart + 1;
     const QByteArray vbrWindow = readBytes(*m_reader, (baseLba + BooticeVbrWindowStart) * SectorSize,
-        (BooticeVbrWindowEnd - BooticeVbrWindowStart + 1) * SectorSize, &readError);
-    bool vbrWindowChain = vbrWindow.size() == int((BooticeVbrWindowEnd - BooticeVbrWindowStart + 1) * SectorSize);
-    for (quint64 index = 0; vbrWindowChain && index <= BooticeVbrWindowEnd - BooticeVbrWindowStart; ++index) {
-        const int offset = int(index * SectorSize);
-        const quint8 type = static_cast<quint8>(vbrWindow[offset + MbrPartitionEntryOffset + 4]);
-        const quint32 partitionStart = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 8);
-        const quint32 partitionSectors = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 12);
-        const quint16 visibleReserved = readLe16(vbrWindow, offset + 0x0E);
-        vbrWindowChain = vbrWindow.mid(offset + 0x47, 4) == QByteArrayLiteral("-ELM")
-            && type != 0 && partitionStart != 0 && partitionSectors != 0
-            && quint64(partitionStart) < imageSectors
-            && quint64(partitionSectors) <= imageSectors - quint64(partitionStart)
-            && visibleReserved != 0
-            && baseLba + BooticeVbrWindowStart + index + visibleReserved == fatStartLba;
+        vbrWindowSectors * SectorSize, &readError);
+    // The VBR window holds three kinds of evidence and they are measured separately.
+    // Only the normal 0x1BE partition entry gates the metadata chain: it is an invariant
+    // the Bootice layout needs and an evasion that edits BPB fields does not touch.
+    // The -ELM run is a tool marker an adversary can erase, and the Reserved-Area-to-FAT
+    // relationship (Reserved != 0 and position + Reserved == FAT start) lives in a BPB
+    // field the evasion rewrites (Reserved Sector Count -> 0).  Both are therefore
+    // recorded as supporting evidence in the reason string and do not gate.
+    int vbrSignatureRun = 0;
+    int vbrEntryRun = 0;
+    int vbrGeometryRun = 0;
+    if (vbrWindow.size() == int(vbrWindowSectors * SectorSize)) {
+        for (quint64 index = 0; index < vbrWindowSectors; ++index) {
+            const int offset = int(index * SectorSize);
+            const quint8 type = static_cast<quint8>(vbrWindow[offset + MbrPartitionEntryOffset + 4]);
+            const quint32 partitionStart = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 8);
+            const quint32 partitionSectors = readLe32(vbrWindow, offset + MbrPartitionEntryOffset + 12);
+            const quint16 visibleReserved = readLe16(vbrWindow, offset + 0x0E);
+            if (vbrWindow.mid(offset + 0x47, 4) == QByteArrayLiteral("-ELM")) {
+                ++vbrSignatureRun;
+            }
+            const bool entryValid = type != 0 && partitionStart != 0 && partitionSectors != 0
+                && quint64(partitionStart) < imageSectors
+                && quint64(partitionSectors) <= imageSectors - quint64(partitionStart);
+            if (entryValid) {
+                ++vbrEntryRun;
+                if (visibleReserved != 0
+                    && baseLba + BooticeVbrWindowStart + index + visibleReserved == fatStartLba) {
+                    ++vbrGeometryRun;
+                }
+            }
+        }
     }
-    probe.metadataChain = vbrWindowChain;
+    probe.metadataChain = vbrEntryRun == int(vbrWindowSectors);
     if (!probe.metadataChain) {
-        probe.reason = QStringLiteral("Bootice VBR window 0x3F..0x5F does not preserve the -ELM, normal partition, and Reserved-Area-to-FAT relationship.");
+        probe.reason = QStringLiteral("Bootice VBR window 0x3F..0x5F failed: %1 of %2 sectors carry a valid normal partition entry (Reserved-to-FAT geometry %3, -ELM marker %4).")
+            .arg(vbrEntryRun)
+            .arg(vbrWindowSectors)
+            .arg(vbrGeometryRun)
+            .arg(vbrSignatureRun);
         return probe;
     }
-    probe.filesystemChain = static_cast<quint8>(bootSector[510]) == 0x55
+    const bool commonBpb = static_cast<quint8>(bootSector[510]) == 0x55
         && static_cast<quint8>(bootSector[511]) == 0xAA
         && bytesPerSector == SectorSize
         && isPowerOfTwo(sectorsPerCluster)
         && reservedSectors > 0
         && fatCount > 0
         && fatSize > 0
-        && clusterCount > 0
-        && rootCluster >= 2
-        && rootCluster <= clusterCount + 1;
+        && clusterCount > 0;
+    probe.fatBits = geometry.fatBits;
+    if (geometry.fatBits == 32) {
+        // FAT32: unchanged — the root directory is a cluster chain inside the data area.
+        probe.filesystemChain = commonBpb && rootCluster >= 2 && rootCluster <= clusterCount + 1;
+    } else if (geometry.fatBits == 16) {
+        // FAT16: a fixed root directory (BPB_RootEntCnt > 0) and a cluster count in the FAT16 range.
+        probe.filesystemChain = commonBpb && geometry.rootEntryCount > 0 && clusterCount < 65525;
+    } else {
+        probe.filesystemChain = false;   // FAT12 is not supported
+    }
+    const QString fsName = geometry.fatBits == 16 ? QStringLiteral("FAT16")
+        : geometry.fatBits == 12 ? QStringLiteral("FAT12") : QStringLiteral("FAT32");
     probe.reason = probe.filesystemChain
-        ? QStringLiteral("Bootice metadata and FAT32 BPB/layout chains passed.")
-        : QStringLiteral("Bootice metadata passed, but the hidden FAT32 BPB/layout chain failed.");
+        ? QStringLiteral("Bootice metadata and %5 BPB/layout chains passed (VBR window entries %1 of %2, Reserved-to-FAT geometry %3 of %2, -ELM marker %4).")
+            .arg(vbrEntryRun)
+            .arg(vbrWindowSectors)
+            .arg(vbrGeometryRun)
+            .arg(vbrSignatureRun)
+            .arg(fsName)
+        : QStringLiteral("Bootice metadata passed, but the hidden %1 BPB/layout chain failed.").arg(fsName);
+    if (!probe.recoveryNote.isEmpty()) {
+        probe.reason += QStringLiteral(" Path: %1.").arg(probe.recoveryNote);
+    }
     return probe;
+}
+
+ShowcaseAnalyzer::BooticeEntryEvidence ShowcaseAnalyzer::evaluateBooticeEntries(const uchar *entry96, const uchar *entry249, quint64 baseLba, quint64 imageSectors) const
+{
+    BooticeEntryEvidence evidence;
+    const auto le32 = [](const uchar *data) {
+        return quint32(data[0]) | (quint32(data[1]) << 8) | (quint32(data[2]) << 16) | (quint32(data[3]) << 24);
+    };
+    const auto isZero = [](const uchar *data) {
+        return std::all_of(data, data + BooticePartitionEntrySize, [](uchar b) { return b == 0; });
+    };
+    // A candidate entry is usable when it is non-empty and lies inside the medium (the same
+    // condition the original rule applies to the matching pair).
+    const auto entryValid = [&](const uchar *data) {
+        const quint8 type = data[4];
+        const quint32 start = le32(data + 8);
+        const quint32 count = le32(data + 12);
+        const quint64 volumeStart = baseLba + quint64(start);
+        return type != 0 && start != 0 && count != 0
+            && volumeStart < imageSectors && quint64(count) <= imageSectors - volumeStart;
+    };
+
+    if (std::equal(entry96, entry96 + BooticePartitionEntrySize, entry249)) {
+        // Path (a): both entries present and identical.  Two erased entries are equal and
+        // zero, which entryValid() rejects.
+        if (entryValid(entry96)) {
+            evidence.valid = true;
+            evidence.type = entry96[4];
+            evidence.relativeStart = le32(entry96 + 8);
+            evidence.sectorCount = le32(entry96 + 12);
+        }
+        return evidence;
+    }
+
+    const bool zero96 = isZero(entry96);
+    const bool zero249 = isZero(entry249);
+    if (zero96 == zero249) {
+        return evidence;   // two non-zero entries that differ (zero96 == zero249 == false)
+    }
+    const uchar *survivor = zero96 ? entry249 : entry96;
+    if (!entryValid(survivor)) {
+        return evidence;
+    }
+    const quint32 start = le32(survivor + 8);
+    const quint32 count = le32(survivor + 12);
+    QString readError;
+    const QByteArray vbr = readBytes(*m_reader, (baseLba + quint64(start)) * SectorSize, SectorSize, &readError);
+    if (vbr.size() != int(SectorSize)) {
+        return evidence;
+    }
+    const quint16 bytesPerSector = readLe16(vbr, 11);
+    const quint32 hiddenSectors = readLe32(vbr, 0x1C);
+    const quint16 totalSectors16 = readLe16(vbr, 0x13);
+    const quint32 totalSectors32 = readLe32(vbr, 0x20);
+    const quint64 totalSectors = totalSectors16 != 0 ? quint64(totalSectors16) : quint64(totalSectors32);
+    const bool vbrOk = readLe16(vbr, 510) == 0xAA55 && bytesPerSector == SectorSize
+        && hiddenSectors == start && totalSectors == count;
+    if (!vbrOk) {
+        return evidence;
+    }
+    evidence.valid = true;
+    evidence.singleEntry = true;
+    evidence.survivingSector = zero96 ? 249 : 96;
+    evidence.type = survivor[4];
+    evidence.relativeStart = start;
+    evidence.sectorCount = count;
+    evidence.note = QStringLiteral("partition entry at +%1 only; +%2 erased; corroborated by hidden VBR HiddenSectors=%3 and TotalSectors=%4 (55AA, 512 bytes/sector)")
+        .arg(evidence.survivingSector).arg(zero96 ? 96 : 249).arg(hiddenSectors).arg(totalSectors);
+    return evidence;
 }
 
 bool ShowcaseAnalyzer::validateFbinstFileList(ImageReader &reader, quint64 baseLba, quint16 fbinstVersion, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage) const
@@ -1130,6 +1448,17 @@ ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeFbinstStructure(quint64 
         && primarySize >= 68ULL + header.listSize
         && baseLba < imageSectors && totalArea > 0 && totalArea <= imageSectors - baseLba;
     if (!probe.metadataChain) {
+        // A5-class path (2026-11-30): the Sub-MBR fields are erased.  Recover them from the
+        // surviving structure; recoverFbinstSubMbr() rejects anything ambiguous and already
+        // runs the file-list/area-layout chain with the recovered values.
+        FbinstRecovery recovered;
+        if (recoverFbinstSubMbr(baseLba, &recovered, nullptr)) {
+            probe.metadataChain = true;
+            probe.filesystemChain = true;
+            probe.recoveryNote = recovered.note;
+            probe.reason = QStringLiteral("Fbinst Sub-MBR recovered path: %1; the file-list/area-layout chain passed with the recovered values.").arg(recovered.note);
+            return probe;
+        }
         probe.reason = QStringLiteral("Fbinst Sub-MBR/version/list-size/area-boundary chain failed.");
         return probe;
     }
@@ -1138,6 +1467,226 @@ ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeFbinstStructure(quint64 
         ? QStringLiteral("Fbinst Sub-MBR and file-list/area-layout chains passed.")
         : QStringLiteral("Fbinst Sub-MBR passed, but the file-list/area-layout chain failed: %1").arg(readError);
     return probe;
+}
+
+bool ShowcaseAnalyzer::recoverFbinstSubMbr(quint64 baseLba, FbinstRecovery *recovered, QString *whyNot) const
+{
+    // A5 zeroes Sub-MBR +4 (version), +8 (file-list size) and +0x0A (Primary boundary).  The fields
+    // below survive: +0 (4 sectors), +6 (file-list sectors used), +0x0C (Extended size), the MBR's
+    // normal partition start L (0x1C6) and the file list at +68.  The Primary boundary is
+    // B = L - Extended size.  Every check rejects rather than guesses.
+    const auto fail = [&](const QString &why) {
+        if (whyNot) {
+            *whyNot = why;
+        }
+        return false;
+    };
+    if (!m_reader || !m_reader->isOpen()) {
+        return fail(QStringLiteral("Image reader is not open."));
+    }
+    const quint64 imageSectors = m_reader->size() / SectorSize;
+    if (baseLba + 68ULL >= imageSectors) {
+        return fail(QStringLiteral("Sub-MBR lies outside the image."));
+    }
+    QString readError;
+    const QByteArray mbr = readBytes(*m_reader, SectorSize * baseLba, SectorSize, &readError);
+    const QByteArray subMbr = readBytes(*m_reader, SectorSize * (baseLba + 64ULL), SectorSize * 4ULL, &readError);
+    if (mbr.size() != int(SectorSize) || subMbr.size() != int(SectorSize * 4)) {
+        return fail(QStringLiteral("MBR or Sub-MBR could not be read."));
+    }
+
+    // (1) +0 is 4 (32-bit compare: the more conservative reading of the field width).
+    if (readLe32(subMbr, 0) != 4) {
+        return fail(QStringLiteral("Sub-MBR +0 is not 4."));
+    }
+    // (2) Extended size E at +0x0C is non-zero.
+    const quint32 extendedSize = readLe32(subMbr, 12);
+    if (extendedSize == 0) {
+        return fail(QStringLiteral("Extended size is zero."));
+    }
+    // (3) MBR normal partition start L (relative to the MBR at baseLba) exceeds E; B = L - E.
+    const quint8 normalType = static_cast<quint8>(mbr[MbrPartitionEntryOffset + 4]);
+    const quint64 normalStart = readLe32(mbr, MbrPartitionEntryOffset + 8);
+    if (normalType == 0 || normalStart == 0 || normalStart <= extendedSize
+        || normalStart > imageSectors - baseLba) {
+        return fail(QStringLiteral("MBR normal partition start does not bracket the Extended area."));
+    }
+    const quint64 boundary = normalStart - extendedSize;
+    if (boundary > 0xFFFFULL) {
+        return fail(QStringLiteral("Recovered Primary boundary does not fit the 16-bit field."));
+    }
+    // (4) File-list sectors used U at +6: 1 <= U <= default list size.
+    const quint16 listUsed = readLe16(subMbr, 6);
+    if (listUsed < 1 || listUsed > FbinstDefaultListSize) {
+        return fail(QStringLiteral("File-list sectors used is out of range."));
+    }
+    if (boundary <= 68ULL + listUsed || boundary < 68ULL + FbinstDefaultListSize
+        || baseLba + 68ULL + listUsed > imageSectors) {
+        return fail(QStringLiteral("Recovered Primary boundary is too small for the file list."));
+    }
+
+    // (5) Parse the file list in both entry formats; exactly one may be valid.
+    const QByteArray fileListSectors = readBytes(*m_reader, SectorSize * (baseLba + 68ULL), SectorSize * quint64(listUsed), &readError);
+    if (fileListSectors.size() != int(SectorSize * quint64(listUsed))) {
+        return fail(QStringLiteral("File list could not be read."));
+    }
+    QByteArray fileList;
+    fileList.reserve(int(quint64(listUsed) * 510ULL));
+    for (quint16 index = 0; index < listUsed; ++index) {
+        fileList.append(fileListSectors.constData() + int(index) * int(SectorSize), 510);
+    }
+    // Names must be printable ASCII; this is what separates the 14- and 18-byte formats, because
+    // the 14-byte parse of an 18-byte entry reads timestamp bytes as part of the name.
+    bool hasPrimaryEntry = false;
+    quint64 firstPrimaryStart = std::numeric_limits<quint64>::max();
+    // Tie-break support: Unix time plausible range 2000-01-01 .. 2099-12-31.
+    constexpr quint64 MinPlausibleUnix = 946684800ULL;
+    constexpr quint64 MaxPlausibleUnix = 4102444799ULL;
+    const auto parse = [&](int headerSize, bool *anyPrimary, quint64 *minPrimaryStart, bool *timesPlausible, quint64 *firstSeconds) -> bool {
+        int offset = 0;
+        int count = 0;
+        *anyPrimary = false;
+        *minPrimaryStart = std::numeric_limits<quint64>::max();
+        *timesPlausible = true;
+        *firstSeconds = 0;
+        while (offset < fileList.size() && static_cast<quint8>(fileList[offset]) != 0) {
+            if (offset + headerSize > fileList.size()) {
+                return false;
+            }
+            const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
+            const quint64 fileStart = readLe32(fileList, offset + 2);
+            const quint64 fileSize = readLe32(fileList, offset + 6);
+            if ((areaType != 0 && areaType != 1) || fileSize == 0) {
+                return false;
+            }
+            const quint64 sectorsUsed = areaType == 0 ? (fileSize + 509ULL) / 510ULL : (fileSize + 511ULL) / 512ULL;
+            if (fileStart < 68ULL + listUsed || fileStart + sectorsUsed > normalStart) {
+                return false;
+            }
+            if (areaType == 0) {
+                *anyPrimary = true;
+                *minPrimaryStart = qMin(*minPrimaryStart, fileStart);
+            }
+            {
+                // Modified time at +0x0A: 4 bytes in the 14-byte format, 8 bytes in the 18-byte format.
+                // The existing parser passes the whole 8-byte value to formatUnixTime as seconds, but
+                // the real v1.701 images carry the seconds in the HIGH dword with the low dword 0, so
+                // a zero low dword is read as seconds = value >> 32 here (tie-break only).
+                const quint64 rawTime = headerSize == 18 ? readLe64(fileList, offset + 10) : quint64(readLe32(fileList, offset + 10));
+                const quint64 seconds = (headerSize == 18 && (rawTime & 0xFFFFFFFFULL) == 0) ? (rawTime >> 32) : rawTime;
+                if (seconds < MinPlausibleUnix || seconds > MaxPlausibleUnix) {
+                    *timesPlausible = false;
+                }
+                if (count == 0) {
+                    *firstSeconds = seconds;
+                }
+            }
+            offset += headerSize;
+            const int nameStart = offset;
+            while (offset < fileList.size() && fileList[offset] != '\0') {
+                const quint8 c = static_cast<quint8>(fileList[offset]);
+                if (c < 0x20 || c > 0x7E) {
+                    return false;
+                }
+                ++offset;
+            }
+            if (offset == nameStart || offset >= fileList.size()) {
+                return false;
+            }
+            ++offset;
+            ++count;
+        }
+        return count >= 1;
+    };
+    bool primary18 = false, primary14 = false;
+    quint64 minStart18 = 0, minStart14 = 0;
+    bool plausible18 = false, plausible14 = false;
+    quint64 firstSeconds18 = 0, firstSeconds14 = 0;
+    const bool valid18 = parse(18, &primary18, &minStart18, &plausible18, &firstSeconds18);
+    const bool valid14 = parse(14, &primary14, &minStart14, &plausible14, &firstSeconds14);
+    if (!valid18 && !valid14) {
+        return fail(QStringLiteral("File list parses in neither entry format."));
+    }
+    bool format18 = valid18;
+    QString tieBreakNote;
+    if (valid18 && valid14) {
+        // Both formats validate (the 14-byte reading of an 18-byte entry takes timestamp bytes as
+        // name characters).  Tie-break by the modified time: a format survives only if every entry's
+        // time is a plausible Unix time (2000-01-01..2099-12-31).  Exactly one survivor decides.
+        const auto describe = [](quint64 seconds) {
+            return QDateTime::fromSecsSinceEpoch(static_cast<qint64>(seconds), Qt::UTC).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        };
+        if (plausible18 == plausible14) {
+            return fail(QStringLiteral("File list parses in both entry formats and the modified-time tie-break does not decide (18-byte plausible=%1, 14-byte plausible=%2).")
+                .arg(plausible18).arg(plausible14));
+        }
+        format18 = plausible18;
+        tieBreakNote = QStringLiteral("; both entry formats parsed, modified-time tie-break decided the %1-byte format (first entry time %2 UTC [%3 s]; the other format gave %4 s, implausible)")
+            .arg(format18 ? 18 : 14)
+            .arg(describe(format18 ? firstSeconds18 : firstSeconds14))
+            .arg(format18 ? firstSeconds18 : firstSeconds14)
+            .arg(format18 ? firstSeconds14 : firstSeconds18);
+    }
+    hasPrimaryEntry = format18 ? primary18 : primary14;
+    firstPrimaryStart = format18 ? minStart18 : minStart14;
+
+    // The file-list size is recovered only as the default 0x380 and only when the data agrees:
+    // the lowest Primary file must start exactly at 68 + 0x380.  No Primary entry means no
+    // corroboration, so recovery fails.
+    if (!hasPrimaryEntry || firstPrimaryStart != 68ULL + FbinstDefaultListSize) {
+        return fail(QStringLiteral("Default file-list size 0x380 is not corroborated by the Primary file starts."));
+    }
+
+    // Surviving non-zero fields must agree with the recovered values.
+    const quint16 currentVersion = readLe16(subMbr, 4);
+    const quint16 currentListSize = readLe16(subMbr, 8);
+    const quint16 currentPrimary = readLe16(subMbr, 10);
+    if (currentListSize != 0 && currentListSize != FbinstDefaultListSize) {
+        return fail(QStringLiteral("Surviving file-list size contradicts the default."));
+    }
+    if (currentPrimary != 0 && quint64(currentPrimary) != boundary) {
+        return fail(QStringLiteral("Surviving Primary boundary contradicts the recovered one."));
+    }
+    quint16 version = format18 ? 0x0701 : 0x0601;
+    if (currentVersion != 0) {
+        const quint8 major = static_cast<quint8>(currentVersion & 0x00FF);
+        const quint8 minor = static_cast<quint8>((currentVersion >> 8) & 0x00FF);
+        const bool currentIs18 = major > 1 || (major == 1 && minor >= 7);
+        if (major == 0 || major > 9 || minor > 99 || currentIs18 != format18) {
+            return fail(QStringLiteral("Surviving version contradicts the file-list entry format."));
+        }
+        version = currentVersion;
+    }
+
+    FbinstRecovery result;
+    result.version = version;
+    result.listUsed = listUsed;
+    result.listSize = FbinstDefaultListSize;
+    result.primarySize = quint32(boundary);
+    result.extendedSize = extendedSize;
+    // Final gate: the ordinary file-list/area-layout chain with the recovered values.
+    if (!validateFbinstFileList(*m_reader, baseLba, version, FbinstHeader{listUsed, FbinstDefaultListSize},
+            result.primarySize, extendedSize, &readError)) {
+        return fail(QStringLiteral("File-list/area-layout chain failed with the recovered values: %1").arg(readError));
+    }
+    result.note = QStringLiteral("Sub-MBR version/file-list size/primary boundary recovered from MBR normal-partition start, extended size and file-list parse "
+        "(version 0x%1 [%2-byte entry format; +4 was 0x%3], file-list size 0x%4 [default, first Primary file at sector %5; +8 was 0x%6], "
+        "primary boundary 0x%7 [= MBR start 0x%8 - extended 0x%9; +0x0A was 0x%10])%11")
+        .arg(version, 4, 16, QLatin1Char('0'))
+        .arg(format18 ? 18 : 14)
+        .arg(currentVersion, 4, 16, QLatin1Char('0'))
+        .arg(FbinstDefaultListSize, 0, 16)
+        .arg(firstPrimaryStart)
+        .arg(currentListSize, 0, 16)
+        .arg(boundary, 0, 16)
+        .arg(normalStart, 0, 16)
+        .arg(extendedSize, 0, 16)
+        .arg(currentPrimary, 0, 16)
+        .arg(tieBreakNote);
+    if (recovered) {
+        *recovered = result;
+    }
+    return true;
 }
 
 ShowcaseAnalyzer::StructureProbe ShowcaseAnalyzer::probeCandidate(const CandidateEvidence &candidate) const
@@ -1209,16 +1758,54 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
         return false;
     }
 
-    const QVector<CandidateEvidence> signatureCandidates = scanRepeatedSignatureCandidates(errorMessage);
+    // Phase 1 sweeps the MBR-unallocated ranges, where both tools place the hidden
+    // area by construction.  Phase 2 continues into the allocated ranges, and runs
+    // only when phase 1 produced nothing whose structure chains both hold -- an
+    // adversary who covers the area with a forged partition entry lands there.
+    const ScanRanges scanRanges = buildScanRanges();
+    QVector<CandidateEvidence> signatureCandidates = scanRepeatedSignatureCandidates(scanRanges.unallocated, errorMessage);
     if (errorMessage && !errorMessage->isEmpty()) {
         return false;
     }
-    if (!recordSummary(partitionDb, QStringLiteral("repeated_signature_candidates"), QString::number(signatureCandidates.size()), errorMessage)) {
+    QVector<CandidateEvidence> structuralCandidates = scanStructuralCandidates(scanRanges.unallocated, errorMessage);
+    if (errorMessage && !errorMessage->isEmpty()) {
         return false;
     }
 
-    const QVector<CandidateEvidence> structuralCandidates = scanStructuralCandidates(errorMessage);
-    if (errorMessage && !errorMessage->isEmpty()) {
+    bool conclusive = false;
+    for (const QVector<CandidateEvidence> *set : {&signatureCandidates, &structuralCandidates}) {
+        for (const CandidateEvidence &candidate : *set) {
+            if (candidate.structuralAnchor == QStringLiteral("None") && candidate.topologyStatus == QStringLiteral("WeakCandidate")) {
+                continue;
+            }
+            const StructureProbe probe = probeCandidate(candidate);
+            if (probe.metadataChain && probe.filesystemChain) {
+                conclusive = true;
+                break;
+            }
+        }
+        if (conclusive) {
+            break;
+        }
+    }
+
+    const bool escalated = !conclusive && !scanRanges.allocated.isEmpty();
+    if (escalated) {
+        signatureCandidates += scanRepeatedSignatureCandidates(scanRanges.allocated, errorMessage);
+        if (errorMessage && !errorMessage->isEmpty()) {
+            return false;
+        }
+        structuralCandidates += scanStructuralCandidates(scanRanges.allocated, errorMessage);
+        if (errorMessage && !errorMessage->isEmpty()) {
+            return false;
+        }
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("scan_scope"), escalated
+            ? QStringLiteral("MBR-unallocated ranges, then allocated ranges (phase 1 inconclusive)")
+            : QStringLiteral("MBR-unallocated ranges only (phase 1 conclusive)"), errorMessage)) {
+        return false;
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("repeated_signature_candidates"), QString::number(signatureCandidates.size()), errorMessage)) {
         return false;
     }
     if (!recordSummary(partitionDb, QStringLiteral("structural_candidates"), QString::number(structuralCandidates.size()), errorMessage)) {
@@ -1299,11 +1886,19 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
         const QString name = candidateToolName(candidate.tool);
         const bool confirmedBySignature = isStrongCandidate(candidate);
         const QString status = QStringLiteral("Confirmed");
-        const QString validation = confirmedBySignature && candidate.tool == CandidateTool::Bootice
-            ? QStringLiteral("64-sector -ELM coverage, normal MBR partition entries, VBR window 0x3F..0x5F, sector 64 MBR, full sector 96/249 partition-entry consistency, and FAT32 structures validated.")
+        QString validation = confirmedBySignature && candidate.tool == CandidateTool::Bootice
+            ? QStringLiteral("64-sector -ELM coverage, normal MBR partition entries, VBR window 0x3F..0x5F, sector 64 MBR, full sector 96/249 partition-entry consistency, and %1 structures validated.")
+                .arg(probe.fatBits == 16 ? QStringLiteral("FAT16") : QStringLiteral("FAT32"))
             : confirmedBySignature
                 ? QStringLiteral("64-sector FBBF coverage, sector 64 Sub-MBR, file-list metadata, and area layout validated.")
                 : QStringLiteral("Signature evidence is absent or insufficient; independent metadata and filesystem structure chains validated.");
+        if (!probe.recoveryNote.isEmpty()) {
+            // A5-class path: say which reduced-evidence path passed and what was recovered.
+            validation = QStringLiteral("Structure chains validated through the A5-class reduced-evidence path (%1): %2")
+                .arg(candidate.tool == CandidateTool::Bootice ? QStringLiteral("one erased Bootice partition entry corroborated by the hidden VBR")
+                                                              : QStringLiteral("Fbinst Sub-MBR field recovery"))
+                .arg(probe.recoveryNote);
+        }
         if (!updateCandidateStatus(partitionDb, candidateId, status, probe, validation, errorMessage)) {
             return false;
         }
@@ -1337,9 +1932,28 @@ bool ShowcaseAnalyzer::analyzeUltraIso(quint64 baseLba, QSqlDatabase &partitionD
         return false;
     }
 
-    const QByteArray booticeSector = readBytes(*m_reader, SectorSize * (baseLba + 96ULL), SectorSize, errorMessage);
+    QByteArray booticeSector = readBytes(*m_reader, SectorSize * (baseLba + 96ULL), SectorSize, errorMessage);
     if (booticeSector.size() != SectorSize) {
         return false;
+    }
+    // A5-class path (2026-11-30): when exactly one of the +96/+249 entries is erased and the
+    // survivor is corroborated by the hidden VBR, take the entry from the surviving sector.
+    bool singleEntryPath = false;
+    {
+        const QByteArray sector249Probe = readBytes(*m_reader, SectorSize * (baseLba + 249ULL), SectorSize, errorMessage);
+        if (sector249Probe.size() != SectorSize) {
+            return false;
+        }
+        const BooticeEntryEvidence evidence = evaluateBooticeEntries(
+            reinterpret_cast<const uchar *>(booticeSector.constData()) + BooticePartitionEntryOffset,
+            reinterpret_cast<const uchar *>(sector249Probe.constData()) + BooticePartitionEntryOffset,
+            baseLba, m_reader->size() / SectorSize);
+        if (evidence.valid && evidence.singleEntry) {
+            singleEntryPath = true;
+            if (evidence.survivingSector == 249) {
+                booticeSector = sector249Probe;
+            }
+        }
     }
 
     const quint8 partitionType = static_cast<quint8>(booticeSector[BooticePartitionEntryOffset + 4]);
@@ -1388,7 +2002,7 @@ bool ShowcaseAnalyzer::analyzeUltraIso(quint64 baseLba, QSqlDatabase &partitionD
     if (duplicateSector.size() != SectorSize) {
         return false;
     }
-    if (!booticePartitionEntriesMatch(booticeSector, duplicateSector)) {
+    if (!singleEntryPath && !booticePartitionEntriesMatch(booticeSector, duplicateSector)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Bootice sector 249 full partition entry does not match sector 96.");
         }
@@ -1594,11 +2208,33 @@ bool ShowcaseAnalyzer::analyzeFbinst(quint64 baseLba, QSqlDatabase &partitionDb,
         return false;
     }
 
-    const quint16 fbinstVersion = readLe16(subMbr, 4);
+    quint16 fbinstVersion = readLe16(subMbr, 4);
+    FbinstHeader header{readLe16(subMbr, 6), readLe16(subMbr, 8)};
+    quint32 primarySize = readLe16(subMbr, 10);
+    quint32 extendedSize = readLe32(subMbr, 12);
+    {
+        // A5-class path (2026-11-30): if the Sub-MBR fails the original metadata test, use the
+        // recovered fields (recoverFbinstSubMbr rejects anything ambiguous).  An intact Sub-MBR
+        // keeps the original values untouched.
+        const quint8 major0 = static_cast<quint8>(fbinstVersion & 0x00FF);
+        const quint8 minor0 = static_cast<quint8>((fbinstVersion >> 8) & 0x00FF);
+        const quint64 imageSectors0 = m_reader->size() / SectorSize;
+        const quint64 totalArea0 = quint64(primarySize) + extendedSize;
+        const bool intact = major0 > 0 && major0 <= 9 && minor0 <= 99
+            && header.listSize > 0 && header.listUsed <= header.listSize
+            && primarySize >= 68ULL + header.listSize
+            && baseLba < imageSectors0 && totalArea0 > 0 && totalArea0 <= imageSectors0 - baseLba;
+        if (!intact) {
+            FbinstRecovery recovered;
+            if (recoverFbinstSubMbr(baseLba, &recovered, nullptr)) {
+                fbinstVersion = recovered.version;
+                header = FbinstHeader{recovered.listUsed, recovered.listSize};
+                primarySize = recovered.primarySize;
+                extendedSize = recovered.extendedSize;
+            }
+        }
+    }
     const QString version = formatFbinstVersion(fbinstVersion);
-    const FbinstHeader header{readLe16(subMbr, 6), readLe16(subMbr, 8)};
-    const quint16 primarySize = readLe16(subMbr, 10);
-    const quint32 extendedSize = readLe32(subMbr, 12);
     const quint8 versionMajor = static_cast<quint8>(fbinstVersion & 0x00FF);
     const quint8 versionMinor = static_cast<quint8>((fbinstVersion >> 8) & 0x00FF);
     const quint64 imageSectors = m_reader->size() / SectorSize;
@@ -2027,7 +2663,7 @@ bool ShowcaseAnalyzer::persistBooticeFat32Ranges(const BooticeFat32Info &info, c
 
     const quint32 lastCluster = quint32(info.clusterCount + 1ULL);
     for (quint32 cluster = 2; cluster <= lastCluster; ++cluster) {
-        const bool free = isFat32FreeCluster(fat, cluster);
+        const bool free = fatEntry(fat, cluster, info.fatBits) == 0;   // FAT16 or FAT32 entry width
         if (free) {
             if (!flushAllocated()) {
                 return false;
@@ -2065,9 +2701,84 @@ bool ShowcaseAnalyzer::scanBooticeDeletedFiles(const BooticeFat32Info &info, con
         return cluster >= 2 && quint64(cluster) <= info.clusterCount + 1ULL;
     };
 
-    QVector<quint32> pendingDirs{info.rootCluster};
+    QVector<quint32> pendingDirs;
     QSet<quint32> visitedDirs;
     int deletedCount = 0;
+    const bool fat16 = info.fatBits == 16;
+    const QString fsName = fat16 ? QStringLiteral("FAT16") : QStringLiteral("FAT32");
+
+    // Records deleted entries found in one directory's bytes and queues its subdirectories.
+    // directoryCluster is 0 for the FAT16 fixed root-directory region.
+    auto scanEntries = [&](const QByteArray &data, quint32 directoryCluster) -> bool {
+        for (int offset = 0; offset + 32 <= data.size(); offset += 32) {
+            const QByteArray entry = data.mid(offset, 32);
+            const quint8 first = static_cast<quint8>(entry[0]);
+            const quint8 attributes = static_cast<quint8>(entry[11]);
+            if (first == 0x00) {
+                continue;
+            }
+            if (attributes == 0x0F || (attributes & 0x08)) {
+                continue;
+            }
+
+            // FAT32 keeps the high word at 0x14; on FAT16 that field is not part of the cluster number.
+            const quint32 startCluster = fat16
+                ? quint32(readLe16(entry, 26))
+                : (quint32(readLe16(entry, 20)) << 16) | readLe16(entry, 26);
+            const quint32 fileSize = readLe32(entry, 28);
+            const bool isDirectory = (attributes & 0x10) != 0;
+
+            if (first == 0xE5) {
+                if (!looksLikeDirectoryEntry(entry)) {
+                    continue;
+                }
+                const QString name = decodeFatShortName(entry.left(11), true);
+                QSqlQuery insert(booticeDb);
+                insert.prepare(QStringLiteral(
+                    "INSERT INTO Bootice_Deleted_Files("
+                    "Directory_Cluster, Entry_Offset, Name_83, Attributes, Start_Cluster, File_Size, Recovery_Method, Validation_Status, Notes"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+                insert.addBindValue(directoryCluster);
+                insert.addBindValue(offset);
+                insert.addBindValue(name);
+                insert.addBindValue(fatAttributesToString(attributes));
+                insert.addBindValue(startCluster);
+                insert.addBindValue(fileSize);
+                insert.addBindValue(isDirectory ? QStringLiteral("Directory metadata only") : QStringLiteral("%1 deleted directory entry; data clusters are free candidates").arg(fsName));
+                insert.addBindValue(validCluster(startCluster) ? QStringLiteral("Candidate") : QStringLiteral("Rejected"));
+                insert.addBindValue(validCluster(startCluster)
+                    ? QStringLiteral("Deleted entry found. File data should be recovered from remaining free clusters and validated by format carver.")
+                    : QStringLiteral("Deleted entry start cluster is outside %1 data area.").arg(fsName));
+                if (!execQuery(insert, errorMessage)) {
+                    return false;
+                }
+                ++deletedCount;
+                continue;
+            }
+
+            if (isDirectory && validCluster(startCluster)) {
+                const QString name = decodeFatShortName(entry.left(11), false);
+                if (name != QStringLiteral(".") && name != QStringLiteral("..")) {
+                    pendingDirs.append(startCluster);
+                }
+            }
+        }
+        return true;
+    };
+
+    if (fat16) {
+        // FAT16: the root directory is a fixed region between the FATs and the data area.
+        const quint64 rootBytes = quint64(info.rootDirSectors) * info.bytesPerSector;
+        const QByteArray rootData = readBytes(*m_reader, info.rootDirStartLba * info.bytesPerSector, rootBytes, errorMessage);
+        if (quint64(rootData.size()) != rootBytes) {
+            return false;
+        }
+        if (!scanEntries(rootData, 0)) {
+            return false;
+        }
+    } else {
+        pendingDirs.append(info.rootCluster);
+    }
 
     while (!pendingDirs.isEmpty()) {
         const quint32 directoryCluster = pendingDirs.takeLast();
@@ -2085,60 +2796,12 @@ bool ShowcaseAnalyzer::scanBooticeDeletedFiles(const BooticeFat32Info &info, con
             if (quint64(clusterData.size()) != clusterBytes) {
                 return false;
             }
-
-            for (int offset = 0; offset + 32 <= clusterData.size(); offset += 32) {
-                const QByteArray entry = clusterData.mid(offset, 32);
-                const quint8 first = static_cast<quint8>(entry[0]);
-                const quint8 attributes = static_cast<quint8>(entry[11]);
-                if (first == 0x00) {
-                    continue;
-                }
-                if (attributes == 0x0F || (attributes & 0x08)) {
-                    continue;
-                }
-
-                const quint32 startCluster = (quint32(readLe16(entry, 20)) << 16) | readLe16(entry, 26);
-                const quint32 fileSize = readLe32(entry, 28);
-                const bool isDirectory = (attributes & 0x10) != 0;
-
-                if (first == 0xE5) {
-                    if (!looksLikeDirectoryEntry(entry)) {
-                        continue;
-                    }
-                    const QString name = decodeFatShortName(entry.left(11), true);
-                    QSqlQuery insert(booticeDb);
-                    insert.prepare(QStringLiteral(
-                        "INSERT INTO Bootice_Deleted_Files("
-                        "Directory_Cluster, Entry_Offset, Name_83, Attributes, Start_Cluster, File_Size, Recovery_Method, Validation_Status, Notes"
-                        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-                    insert.addBindValue(directoryCluster);
-                    insert.addBindValue(offset);
-                    insert.addBindValue(name);
-                    insert.addBindValue(fatAttributesToString(attributes));
-                    insert.addBindValue(startCluster);
-                    insert.addBindValue(fileSize);
-                    insert.addBindValue(isDirectory ? QStringLiteral("Directory metadata only") : QStringLiteral("FAT32 deleted directory entry; data clusters are free candidates"));
-                    insert.addBindValue(validCluster(startCluster) ? QStringLiteral("Candidate") : QStringLiteral("Rejected"));
-                    insert.addBindValue(validCluster(startCluster)
-                        ? QStringLiteral("Deleted entry found. File data should be recovered from remaining free clusters and validated by format carver.")
-                        : QStringLiteral("Deleted entry start cluster is outside FAT32 data area."));
-                    if (!execQuery(insert, errorMessage)) {
-                        return false;
-                    }
-                    ++deletedCount;
-                    continue;
-                }
-
-                if (isDirectory && validCluster(startCluster)) {
-                    const QString name = decodeFatShortName(entry.left(11), false);
-                    if (name != QStringLiteral(".") && name != QStringLiteral("..")) {
-                        pendingDirs.append(startCluster);
-                    }
-                }
+            if (!scanEntries(clusterData, directoryCluster)) {
+                return false;
             }
 
-            const quint32 nextCluster = fat32Entry(fat, currentCluster);
-            if (isFat32EndOfChain(nextCluster) || !validCluster(nextCluster)) {
+            const quint32 nextCluster = fatEntry(fat, currentCluster, info.fatBits);
+            if (isFatEndOfChain(nextCluster, info.fatBits) || !validCluster(nextCluster)) {
                 break;
             }
             currentCluster = nextCluster;
@@ -2169,36 +2832,44 @@ bool ShowcaseAnalyzer::analyzeBooticeFat32(quint64 startLba, quint64 sectorCount
         return false;
     }
 
+    // FAT12/16 support (2026-11-30): FAT32 values are computed exactly as before; FAT16 adds the
+    // fixed root-directory region between the FATs and the data area.
+    const FatGeometry geometry = readFatGeometry(bootSector, sectorCount);
     BooticeFat32Info info;
     info.volumeStartLba = startLba;
-    info.bytesPerSector = readLe16(bootSector, 11);
-    info.sectorsPerCluster = static_cast<quint8>(bootSector[13]);
-    info.reservedSectors = readLe16(bootSector, 14);
-    info.fatCount = static_cast<quint8>(bootSector[16]);
-    const quint16 totalSectors16 = readLe16(bootSector, 19);
-    const quint16 fatSize16 = readLe16(bootSector, 22);
-    const quint32 totalSectors32 = readLe32(bootSector, 32);
-    info.fatSizeSectors = fatSize16 != 0 ? fatSize16 : readLe32(bootSector, 36);
-    info.rootCluster = readLe32(bootSector, 44);
-    info.volumeSectorCount = totalSectors16 != 0 ? totalSectors16 : totalSectors32;
+    info.bytesPerSector = geometry.bytesPerSector;
+    info.sectorsPerCluster = geometry.sectorsPerCluster;
+    info.reservedSectors = geometry.reservedSectors;
+    info.fatCount = geometry.fatCount;
+    info.fatSizeSectors = geometry.fatSize;
+    info.rootCluster = geometry.rootCluster;
+    info.fatBits = geometry.fatBits;
+    info.rootEntryCount = geometry.rootEntryCount;
+    info.rootDirSectors = geometry.rootDirSectors;
+    info.volumeSectorCount = geometry.totalSectors;
     if (info.volumeSectorCount == 0 || info.volumeSectorCount > sectorCount) {
         info.volumeSectorCount = sectorCount;
     }
 
+    const bool rootValid = info.fatBits == 32 ? info.rootCluster >= 2
+        : info.fatBits == 16 ? info.rootEntryCount > 0
+        : false;   // FAT12 is not supported
     if ((info.bytesPerSector != 512 && info.bytesPerSector != 1024 && info.bytesPerSector != 2048 && info.bytesPerSector != 4096)
         || !isPowerOfTwo(info.sectorsPerCluster)
         || info.reservedSectors == 0
         || info.fatCount == 0
         || info.fatSizeSectors == 0
-        || info.rootCluster < 2) {
+        || !rootValid) {
         if (errorMessage) {
-            *errorMessage = QStringLiteral("Bootice hidden volume FAT32 BPB is invalid or unsupported.");
+            *errorMessage = QStringLiteral("Bootice hidden volume %1 BPB is invalid or unsupported.")
+                .arg(info.fatBits == 16 ? QStringLiteral("FAT16") : info.fatBits == 12 ? QStringLiteral("FAT12") : QStringLiteral("FAT32"));
         }
         return false;
     }
 
     info.fatStartLba = startLba + info.reservedSectors;
-    info.dataStartLba = info.fatStartLba + quint64(info.fatCount) * info.fatSizeSectors;
+    info.rootDirStartLba = info.fatStartLba + quint64(info.fatCount) * info.fatSizeSectors;
+    info.dataStartLba = info.rootDirStartLba + info.rootDirSectors;   // rootDirSectors == 0 for FAT32
     const quint64 dataStartRelative = info.dataStartLba - startLba;
     if (dataStartRelative >= info.volumeSectorCount) {
         if (errorMessage) {

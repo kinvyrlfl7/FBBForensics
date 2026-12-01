@@ -42,6 +42,12 @@ private:
         quint64 fatStartLba = 0;
         quint64 dataStartLba = 0;
         quint64 clusterCount = 0;
+        // FAT12/16 support (2026-11-30): FAT width and the fixed root-directory region.
+        // For FAT32, rootEntryCount and rootDirSectors are 0 and the root is rootCluster.
+        int fatBits = 32;
+        quint32 rootEntryCount = 0;
+        quint32 rootDirSectors = 0;
+        quint64 rootDirStartLba = 0;
     };
 
     void reportProgress(int value, const QString &message) const;
@@ -75,6 +81,50 @@ private:
         bool metadataChain = false;
         bool filesystemChain = false;
         QString reason;
+        int fatBits = 0;   // Bootice hidden volume FAT width once the filesystem chain is evaluated (16 or 32)
+        // A5-class detection (2026-11-30): non-empty only when a chain passed through a
+        // reduced-evidence path (one Bootice entry erased, or Fbinst Sub-MBR fields recovered).
+        QString recoveryNote;
+    };
+
+    // Bootice sector +96 / +249 partition-entry evidence.  `singleEntry` is set when exactly
+    // one of the two entries survives and the hidden VBR corroborates it.
+    struct BooticeEntryEvidence
+    {
+        bool valid = false;
+        bool singleEntry = false;
+        int survivingSector = 0;      // 96 or 249 when singleEntry
+        quint8 type = 0;
+        quint32 relativeStart = 0;
+        quint32 sectorCount = 0;
+        QString note;
+    };
+
+    // Fbinst Sub-MBR fields recovered from the surviving structure.
+    struct FbinstRecovery
+    {
+        quint16 version = 0;
+        quint16 listUsed = 0;
+        quint16 listSize = 0;
+        quint32 primarySize = 0;
+        quint32 extendedSize = 0;
+        QString note;
+    };
+
+    // Half-open [start, end) sector range.
+    struct ScanRange
+    {
+        quint64 start = 0;
+        quint64 end = 0;
+    };
+
+    // The medium split by MBR allocation state.  The hidden area is unallocated
+    // by construction, so `unallocated` is swept first and `allocated` only when
+    // that sweep is inconclusive.
+    struct ScanRanges
+    {
+        QVector<ScanRange> unallocated;
+        QVector<ScanRange> allocated;
     };
 
     QVector<quint64> m_primarySectors;
@@ -90,15 +140,18 @@ private:
     bool recordSummary(QSqlDatabase &database, const QString &key, const QString &value, QString *errorMessage) const;
 
     bool readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QSqlDatabase &fbinstDb, QString *errorMessage);
-    QVector<CandidateEvidence> scanRepeatedSignatureCandidates(QString *errorMessage) const;
-    QVector<CandidateEvidence> scanStructuralCandidates(QString *errorMessage) const;
+    QVector<CandidateEvidence> scanRepeatedSignatureCandidates(const QVector<ScanRange> &ranges, QString *errorMessage) const;
+    QVector<CandidateEvidence> scanStructuralCandidates(const QVector<ScanRange> &ranges, QString *errorMessage) const;
     CandidateEvidence measureCandidate(CandidateTool tool, quint64 baseLba, const QByteArray &sectors) const;
     bool isSignatureAt(CandidateTool tool, quint64 lba, QString *errorMessage) const;
     bool persistCandidateEvidence(QSqlDatabase &partitionDb, const CandidateEvidence &evidence, qint64 *candidateId, QString *errorMessage) const;
     bool updateCandidateStatus(QSqlDatabase &partitionDb, qint64 candidateId, const QString &status, const StructureProbe &probe, const QString &reason, QString *errorMessage) const;
+    ScanRanges buildScanRanges() const;
     StructureProbe probeCandidate(const CandidateEvidence &candidate) const;
     StructureProbe probeBooticeStructure(quint64 baseLba) const;
     StructureProbe probeFbinstStructure(quint64 baseLba) const;
+    BooticeEntryEvidence evaluateBooticeEntries(const uchar *entry96, const uchar *entry249, quint64 baseLba, quint64 imageSectors) const;
+    bool recoverFbinstSubMbr(quint64 baseLba, FbinstRecovery *recovered, QString *whyNot) const;
     bool validateFbinstFileList(ImageReader &reader, quint64 baseLba, quint16 fbinstVersion, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage) const;
     static QString candidateToolName(CandidateTool tool);
     static bool isStrongCandidate(const CandidateEvidence &evidence);
