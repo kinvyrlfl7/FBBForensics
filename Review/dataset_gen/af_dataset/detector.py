@@ -23,6 +23,7 @@ _BOOTICE_COUNTER_OFFSET = 0x1BC
 _BOOTICE_DISTANCE_OFFSET = 0x1C
 _BOOTICE_CUSTOM_SECTOR = 96
 _BOOTICE_VBR_SECTOR = 63
+_BOOTICE_VBR_WINDOW = 33
 
 
 def _bytes_at(buf: bytes, offset: int, size: int) -> bytes:
@@ -135,14 +136,28 @@ def _evaluate_bootice(buf: bytes, base: int, total_sectors: int) -> dict[str, An
     reserved = read_u16_le(buf, vbr + 0x0E)
     fat_count_data = _bytes_at(buf, vbr + 0x10, 1)
     fat_count = fat_count_data[0] if fat_count_data else None
-    vbrgeom = reserved is not None and reserved > 0 and fat_count in (1, 2) and base + _BOOTICE_VBR_SECTOR + reserved <= total_sectors
+    # Reserved and fat_count are fields the BPB evasion rewrites, so they are recorded only
+    # (see vbr_geometry below) and never gate any level. The gate is the normal partition
+    # entry at 0x1BE in every sector of the 33-sector VBR window (63..95), as in the C++ rule.
+    vbrentry = True
+    for sector in range(_BOOTICE_VBR_SECTOR, _BOOTICE_VBR_SECTOR + _BOOTICE_VBR_WINDOW):
+        entry = (base + sector) * SECTOR_SIZE + 0x1BE
+        etype = _bytes_at(buf, entry + 4, 1)
+        estart = _read_u32_le(buf, entry + 8)
+        esize = _read_u32_le(buf, entry + 12)
+        if not (
+            etype and etype[0] != 0 and estart is not None and esize is not None
+            and estart != 0 and esize != 0 and estart < total_sectors and esize <= total_sectors - estart
+        ):
+            vbrentry = False
+            break
     return {
         "base": base,
         "E_sig": signature,
         "E_counter": counter_run >= 32 and distance_run >= 32,
         "E_pattern": pattern_run >= PATTERN_SECTORS,
         "E_customsector": customsector,
-        "E_vbrgeom": vbrgeom,
+        "E_vbrentry": vbrentry,
         "counter_run": counter_run,
         "distance_run": distance_run,
         "pattern_run": pattern_run,
@@ -166,8 +181,8 @@ def _select(evaluations: list[dict[str, Any]], level: str, tool: str) -> dict[st
     if level == "D1":
         return default if default["E_sig"] and default["E_counter"] else None
     if level == "D2":
-        return default if default["E_sig"] and default["E_counter"] and default["E_vbrgeom"] else None
-    return next((item for item in evaluations if item["E_customsector"] and (item["E_pattern"] or item["E_counter"] or item["E_vbrgeom"] or item["E_sig"])), None)
+        return default if default["E_sig"] and default["E_counter"] and default["E_vbrentry"] else None
+    return next((item for item in evaluations if item["E_customsector"] and (item["E_pattern"] or item["E_counter"] or item["E_vbrentry"] or item["E_sig"])), None)
 
 
 def _detect_one(buf: bytes, level: str, total_sectors: int, tool: str) -> dict[str, Any]:
