@@ -117,11 +117,16 @@ QString readGptName(const QByteArray &entry)
     return name.trimmed();
 }
 
-bool materializeReaderToRawFile(ImageReader &reader, QTemporaryFile &rawFile, QString *errorMessage)
+// resourceIoFailure is set when the failure is a resource or I/O one (temporary file creation or
+// write failure, out of space, a reader I/O failure); it is left untouched for other failures.
+bool materializeReaderToRawFile(ImageReader &reader, QTemporaryFile &rawFile, QString *errorMessage, bool *resourceIoFailure)
 {
     rawFile.setFileTemplate(QDir::tempPath() + QStringLiteral("/FBBForensics_E01_XXXXXX.raw"));
     rawFile.setAutoRemove(true);
     if (!rawFile.open()) {
+        if (resourceIoFailure) {
+            *resourceIoFailure = true;
+        }
         if (errorMessage) {
             *errorMessage = QStringLiteral("Unable to create temporary raw image for E01 processing: %1").arg(rawFile.errorString());
         }
@@ -134,16 +139,30 @@ bool materializeReaderToRawFile(ImageReader &reader, QTemporaryFile &rawFile, QS
         const quint64 bytesToRead = qMin<quint64>(ChunkSize, imageSize - offset);
         const QByteArray chunk = reader.read(offset, bytesToRead, errorMessage);
         if (quint64(chunk.size()) != bytesToRead) {
+            if (resourceIoFailure && reader.lastReadFailure() == ImageReader::ReadFailure::Io) {
+                *resourceIoFailure = true;
+            }
             return false;
         }
         if (rawFile.write(chunk) != chunk.size()) {
+            if (resourceIoFailure) {
+                *resourceIoFailure = true;
+            }
             if (errorMessage) {
                 *errorMessage = QStringLiteral("Unable to write temporary raw image for E01 processing: %1").arg(rawFile.errorString());
             }
             return false;
         }
     }
-    rawFile.flush();
+    if (!rawFile.flush()) {
+        if (resourceIoFailure) {
+            *resourceIoFailure = true;
+        }
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("Unable to write temporary raw image for E01 processing: %1").arg(rawFile.errorString());
+        }
+        return false;
+    }
     return true;
 }
 
@@ -680,7 +699,11 @@ bool ShowcaseAnalyzer::recordSummary(QSqlDatabase &database, const QString &key,
 
 QByteArray ShowcaseAnalyzer::readBytes(ImageReader &reader, quint64 offset, quint64 size, QString *errorMessage) const
 {
-    return reader.read(offset, size, errorMessage);
+    const QByteArray data = reader.read(offset, size, errorMessage);
+    if (quint64(data.size()) != size && reader.lastReadFailure() == ImageReader::ReadFailure::Io) {
+        m_resourceIoFailure = true;
+    }
+    return data;
 }
 
 quint16 ShowcaseAnalyzer::readLe16(const QByteArray &data, int offset)
@@ -1841,6 +1864,7 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
     bool hasAnalystCandidate = false;
     QString analystReason;
     QStringList confirmedNames;
+    QStringList incompleteNames;
     for (const CandidateEvidence &candidate : candidates) {
         qint64 candidateId = -1;
         if (!persistCandidateEvidence(partitionDb, candidate, &candidateId, errorMessage)) {
@@ -1872,9 +1896,21 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
         }
 
         QString validationError;
+        m_resourceIoFailure = false;
         const bool valid = candidate.tool == CandidateTool::Bootice
             ? analyzeUltraIso(candidate.baseLba, partitionDb, booticeDb, &validationError)
             : analyzeFbinst(candidate.baseLba, partitionDb, fbinstDb, &validationError);
+        if (!valid && m_resourceIoFailure) {
+            // Both structure chains passed; only the final tool-specific stage could not run to the
+            // end because of a resource or I/O failure.  That is not evidence against the candidate.
+            const QString reason = QStringLiteral("Analysis incomplete (resource/I-O error): %1")
+                .arg(validationError.isEmpty() ? QStringLiteral("Tool-specific structure validation could not complete.") : validationError);
+            if (!updateCandidateStatus(partitionDb, candidateId, QStringLiteral("Incomplete"), probe, reason, errorMessage)) {
+                return false;
+            }
+            incompleteNames.append(QStringLiteral("%1 at LBA %2 (Incomplete)").arg(candidateToolName(candidate.tool)).arg(candidate.baseLba));
+            continue;
+        }
         if (!valid) {
             const QString reason = validationError.isEmpty() ? QStringLiteral("Tool-specific structure validation failed.") : validationError;
             if (!updateCandidateStatus(partitionDb, candidateId, QStringLiteral("Rejected"), probe, reason, errorMessage)) {
@@ -1903,6 +1939,17 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
             return false;
         }
         confirmedNames.append(QStringLiteral("%1 at LBA %2 (%3)").arg(name).arg(candidate.baseLba).arg(status));
+    }
+
+    if (!incompleteNames.isEmpty()) {
+        // An unfinished candidate keeps the whole run from being reported as complete, whatever else
+        // was confirmed or flagged for review.
+        const QStringList detail = confirmedNames + incompleteNames;
+        return recordSummary(partitionDb, QStringLiteral("hidden_boot_type"),
+                confirmedNames.isEmpty() ? QStringLiteral("Analysis incomplete")
+                    : QStringLiteral("Confirmed %1 hidden area(s); analysis incomplete for %2").arg(confirmedNames.size()).arg(incompleteNames.size()), errorMessage)
+            && recordSummary(partitionDb, QStringLiteral("hidden_boot_validation"), detail.join(QStringLiteral("; ")), errorMessage)
+            && recordSummary(partitionDb, QStringLiteral("verification_status"), QStringLiteral("Incomplete"), errorMessage);
     }
 
     if (!confirmedNames.isEmpty()) {
@@ -2339,7 +2386,13 @@ bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint64 baseLb
         const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
         const quint32 fileStart = readLe32(fileList, offset + 2);
         const quint32 fileSize = readLe32(fileList, offset + 6);
-        const quint64 modifiedTime = has64BitModifiedTime ? readLe64(fileList, offset + 10) : readLe32(fileList, offset + 10);
+        quint64 modifiedTime = has64BitModifiedTime ? readLe64(fileList, offset + 10) : readLe32(fileList, offset + 10);
+        // v1.701 stores the 8-byte modified time with the low dword 0 and the Unix seconds in the
+        // high dword; decode those as seconds = value >> 32.  Any other 8-byte value, and every
+        // 4-byte (v1.607) value, keeps the plain reading.
+        if (has64BitModifiedTime && (modifiedTime & 0xFFFFFFFFULL) == 0) {
+            modifiedTime >>= 32;
+        }
         if (areaType != 0 && areaType != 1) {
             if (errorMessage) {
                 *errorMessage = QStringLiteral("Corrupted Fbinst file list: invalid data area type %1 at offset %2.")
@@ -2942,7 +2995,7 @@ bool ShowcaseAnalyzer::enumerateBooticeRoot(quint64 startLba, QSqlDatabase &boot
             return false;
         }
         reportProgress(78, QStringLiteral("Preparing E01 image for Bootice filesystem listing..."));
-        if (!materializeReaderToRawFile(*m_reader, temporaryRaw, errorMessage)) {
+        if (!materializeReaderToRawFile(*m_reader, temporaryRaw, errorMessage, &m_resourceIoFailure)) {
             return false;
         }
         tskSourcePath = temporaryRaw.fileName();

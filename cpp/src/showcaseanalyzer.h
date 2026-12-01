@@ -129,6 +129,10 @@ private:
 
     QVector<quint64> m_primarySectors;
     QVector<quint64> m_extendedSectors;
+    // Set (never by message matching) at the site where a resource or I/O failure happens: temporary
+    // raw image creation/write failure, or an ImageReader read that failed with ReadFailure::Io.
+    // The candidate loop clears it before the tool-specific stage and reads it after a failure.
+    mutable bool m_resourceIoFailure = false;
     std::function<void(int, const QString &)> m_progressCallback;
 
     bool resetPartitionSchema(QSqlDatabase &database, QString *errorMessage) const;
