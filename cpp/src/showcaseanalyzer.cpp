@@ -1786,13 +1786,21 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
     // only when phase 1 produced nothing whose structure chains both hold -- an
     // adversary who covers the area with a forged partition entry lands there.
     const ScanRanges scanRanges = buildScanRanges();
-    QVector<CandidateEvidence> signatureCandidates = scanRepeatedSignatureCandidates(scanRanges.unallocated, errorMessage);
-    if (errorMessage && !errorMessage->isEmpty()) {
-        return false;
+    const bool runSignaturePath = m_candidatePaths != CandidatePaths::StructureOnly;
+    const bool runStructuralPath = m_candidatePaths != CandidatePaths::SignatureOnly;
+    QVector<CandidateEvidence> signatureCandidates;
+    if (runSignaturePath) {
+        signatureCandidates = scanRepeatedSignatureCandidates(scanRanges.unallocated, errorMessage);
+        if (errorMessage && !errorMessage->isEmpty()) {
+            return false;
+        }
     }
-    QVector<CandidateEvidence> structuralCandidates = scanStructuralCandidates(scanRanges.unallocated, errorMessage);
-    if (errorMessage && !errorMessage->isEmpty()) {
-        return false;
+    QVector<CandidateEvidence> structuralCandidates;
+    if (runStructuralPath) {
+        structuralCandidates = scanStructuralCandidates(scanRanges.unallocated, errorMessage);
+        if (errorMessage && !errorMessage->isEmpty()) {
+            return false;
+        }
     }
 
     bool conclusive = false;
@@ -1814,18 +1822,28 @@ bool ShowcaseAnalyzer::readMbr(QSqlDatabase &partitionDb, QSqlDatabase &booticeD
 
     const bool escalated = !conclusive && !scanRanges.allocated.isEmpty();
     if (escalated) {
-        signatureCandidates += scanRepeatedSignatureCandidates(scanRanges.allocated, errorMessage);
-        if (errorMessage && !errorMessage->isEmpty()) {
-            return false;
+        if (runSignaturePath) {
+            signatureCandidates += scanRepeatedSignatureCandidates(scanRanges.allocated, errorMessage);
+            if (errorMessage && !errorMessage->isEmpty()) {
+                return false;
+            }
         }
-        structuralCandidates += scanStructuralCandidates(scanRanges.allocated, errorMessage);
-        if (errorMessage && !errorMessage->isEmpty()) {
-            return false;
+        if (runStructuralPath) {
+            structuralCandidates += scanStructuralCandidates(scanRanges.allocated, errorMessage);
+            if (errorMessage && !errorMessage->isEmpty()) {
+                return false;
+            }
         }
     }
     if (!recordSummary(partitionDb, QStringLiteral("scan_scope"), escalated
             ? QStringLiteral("MBR-unallocated ranges, then allocated ranges (phase 1 inconclusive)")
             : QStringLiteral("MBR-unallocated ranges only (phase 1 conclusive)"), errorMessage)) {
+        return false;
+    }
+    if (!recordSummary(partitionDb, QStringLiteral("candidate_paths"),
+            m_candidatePaths == CandidatePaths::SignatureOnly ? QStringLiteral("signature")
+            : m_candidatePaths == CandidatePaths::StructureOnly ? QStringLiteral("structure")
+            : QStringLiteral("both"), errorMessage)) {
         return false;
     }
     if (!recordSummary(partitionDb, QStringLiteral("repeated_signature_candidates"), QString::number(signatureCandidates.size()), errorMessage)) {

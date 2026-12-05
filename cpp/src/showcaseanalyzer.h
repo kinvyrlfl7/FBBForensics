@@ -19,7 +19,17 @@ public:
 
     explicit ShowcaseAnalyzer(const QString &sourcePath);
 
+    // Which candidate-generation path(s) the hidden-area sweep runs (A/B separation experiment).
+    // Both is the production behaviour; the other two leave the skipped path's vector empty.
+    enum class CandidatePaths
+    {
+        Both,
+        SignatureOnly,
+        StructureOnly
+    };
+
     void setProgressCallback(std::function<void(int, const QString &)> callback);
+    void setCandidatePaths(CandidatePaths paths) { m_candidatePaths = paths; }
     bool analyze(QSqlDatabase &partitionDb, QSqlDatabase &booticeDb, QSqlDatabase &fbinstDb, QString *errorMessage = nullptr);
 
 private:
@@ -133,6 +143,7 @@ private:
     // raw image creation/write failure, or an ImageReader read that failed with ReadFailure::Io.
     // The candidate loop clears it before the tool-specific stage and reads it after a failure.
     mutable bool m_resourceIoFailure = false;
+    CandidatePaths m_candidatePaths = CandidatePaths::Both;
     std::function<void(int, const QString &)> m_progressCallback;
 
     bool resetPartitionSchema(QSqlDatabase &database, QString *errorMessage) const;
