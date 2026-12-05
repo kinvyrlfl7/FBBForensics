@@ -279,7 +279,7 @@ QString databasePath(const QString &caseDir, const QString &key)
 void printUsage(QTextStream &out)
 {
     writeLine(out, QStringLiteral("FBBForensicsCLI commands:"));
-    writeLine(out, QStringLiteral("  analyze --source <image|\\\\.\\PhysicalDriveN> --case-dir <directory>"));
+    writeLine(out, QStringLiteral("  analyze --source <image|\\\\.\\PhysicalDriveN> --case-dir <directory> [--candidate-paths <both|signature|structure>]"));
     writeLine(out, QStringLiteral("  summary --case-dir <directory>"));
     writeLine(out, QStringLiteral("  list --case-dir <directory> --db <partition|bootice|fbinst|benchmark> [--table <name>]"));
     writeLine(out, QStringLiteral("  extract-fbinst --source <image> --case-dir <directory> --output <directory> (--id <row-id>|--all)"));
@@ -392,7 +392,8 @@ int main(int argc, char *argv[])
     QCommandLineOption tableOption(QStringList{QStringLiteral("table")}, QStringLiteral("Table name for list."), QStringLiteral("table"));
     QCommandLineOption idOption(QStringList{QStringLiteral("id")}, QStringLiteral("SQLite row ID for extraction; shown as Row_Id by list."), QStringLiteral("id"));
     QCommandLineOption allOption(QStringList{QStringLiteral("all")}, QStringLiteral("Extract every eligible Fbinst file."));
-    parser.addOptions({sourceOption, caseOption, outputOption, dbOption, tableOption, idOption, allOption});
+    QCommandLineOption candidatePathsOption(QStringList{QStringLiteral("candidate-paths")}, QStringLiteral("analyze only: hidden-area candidate generation path (both, signature, or structure; default both)."), QStringLiteral("mode"), QStringLiteral("both"));
+    parser.addOptions({sourceOption, caseOption, outputOption, dbOption, tableOption, idOption, allOption, candidatePathsOption});
     parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("Command to execute."));
     if (!parser.parse(app.arguments())) {
         writeLine(err, parser.errorText());
@@ -416,6 +417,12 @@ int main(int argc, char *argv[])
     const QString source = parser.value(sourceOption).trimmed();
 
     if (command == QStringLiteral("analyze")) {
+        const QString candidatePathsValue = parser.value(candidatePathsOption).trimmed().toLower();
+        ShowcaseAnalyzer::CandidatePaths candidatePaths = ShowcaseAnalyzer::CandidatePaths::Both;
+        if (candidatePathsValue == QStringLiteral("both")) candidatePaths = ShowcaseAnalyzer::CandidatePaths::Both;
+        else if (candidatePathsValue == QStringLiteral("signature")) candidatePaths = ShowcaseAnalyzer::CandidatePaths::SignatureOnly;
+        else if (candidatePathsValue == QStringLiteral("structure")) candidatePaths = ShowcaseAnalyzer::CandidatePaths::StructureOnly;
+        else { writeLine(err, QStringLiteral("--candidate-paths must be both, signature, or structure.")); return 2; }
         if (source.isEmpty() || caseDir.isEmpty() || !QDir().mkpath(caseDir)) { writeLine(err, QStringLiteral("analyze requires --source and --case-dir.")); return 2; }
         QString effectiveSource = source;
         if (isPhysicalDrivePath(source)) {
@@ -435,6 +442,7 @@ int main(int argc, char *argv[])
         QSqlDatabase fbinst = openDatabase(fbinstPath, prefix + QStringLiteral("_fbinst"), &errorMessage);
         if (!partition.isOpen() || !bootice.isOpen() || !fbinst.isOpen()) { writeLine(err, QStringLiteral("Unable to open case databases: %1").arg(errorMessage)); benchmark.finishRun(QStringLiteral("Failed"), errorMessage); return 4; }
         ShowcaseAnalyzer analyzer(effectiveSource);
+        analyzer.setCandidatePaths(candidatePaths);
         analyzer.setProgressCallback([&out, &benchmark](int value, const QString &message) { benchmark.sample(QStringLiteral("Analysis"), value, message); writeLine(out, QStringLiteral("[%1%] %2").arg(value).arg(message)); });
         const bool ok = analyzer.analyze(partition, bootice, fbinst, &errorMessage);
         if (!ok) { benchmark.finishRun(QStringLiteral("Failed"), errorMessage); writeLine(err, QStringLiteral("Analysis failed: %1").arg(errorMessage)); return 5; }
