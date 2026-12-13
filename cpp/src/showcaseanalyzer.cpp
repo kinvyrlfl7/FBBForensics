@@ -1419,12 +1419,14 @@ bool ShowcaseAnalyzer::validateFbinstFileList(ImageReader &reader, quint64 baseL
         }
         const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
         const quint32 fileStart = readLe32(fileList, offset + 2);
-        const quint32 fileSize = readLe32(fileList, offset + 6);
+        // v1.701 (18-byte header) stores an 8-byte file size; v1.607 (14-byte header) a 4-byte one.
+        const quint64 fileSize = entryHeaderSize == 18 ? readLe64(fileList, offset + 6) : quint64(readLe32(fileList, offset + 6));
         if ((areaType != 0 && areaType != 1) || fileSize == 0) {
             if (errorMessage) *errorMessage = QStringLiteral("Fbinst file-list entry has an invalid area type or zero size.");
             return false;
         }
-        const quint64 sectorsUsed = areaType == 0 ? (quint64(fileSize) + 509ULL) / 510ULL : (quint64(fileSize) + 511ULL) / 512ULL;
+        const quint64 sectorBytes = areaType == 0 ? 510ULL : 512ULL;
+        const quint64 sectorsUsed = fileSize / sectorBytes + (fileSize % sectorBytes != 0 ? 1 : 0);
         const quint64 fileEnd = quint64(fileStart) + sectorsUsed;
         const bool rangeValid = areaType == 0
             ? quint64(fileStart) >= primaryDataStart && fileEnd <= primarySize
@@ -1578,11 +1580,12 @@ bool ShowcaseAnalyzer::recoverFbinstSubMbr(quint64 baseLba, FbinstRecovery *reco
             }
             const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
             const quint64 fileStart = readLe32(fileList, offset + 2);
-            const quint64 fileSize = readLe32(fileList, offset + 6);
+            const quint64 fileSize = headerSize == 18 ? readLe64(fileList, offset + 6) : quint64(readLe32(fileList, offset + 6));
             if ((areaType != 0 && areaType != 1) || fileSize == 0) {
                 return false;
             }
-            const quint64 sectorsUsed = areaType == 0 ? (fileSize + 509ULL) / 510ULL : (fileSize + 511ULL) / 512ULL;
+            const quint64 sectorBytes = areaType == 0 ? 510ULL : 512ULL;
+            const quint64 sectorsUsed = fileSize / sectorBytes + (fileSize % sectorBytes != 0 ? 1 : 0);
             if (fileStart < 68ULL + listUsed || fileStart + sectorsUsed > normalStart) {
                 return false;
             }
@@ -1591,12 +1594,8 @@ bool ShowcaseAnalyzer::recoverFbinstSubMbr(quint64 baseLba, FbinstRecovery *reco
                 *minPrimaryStart = qMin(*minPrimaryStart, fileStart);
             }
             {
-                // Modified time at +0x0A: 4 bytes in the 14-byte format, 8 bytes in the 18-byte format.
-                // The existing parser passes the whole 8-byte value to formatUnixTime as seconds, but
-                // the real v1.701 images carry the seconds in the HIGH dword with the low dword 0, so
-                // a zero low dword is read as seconds = value >> 32 here (tie-break only).
-                const quint64 rawTime = headerSize == 18 ? readLe64(fileList, offset + 10) : quint64(readLe32(fileList, offset + 10));
-                const quint64 seconds = (headerSize == 18 && (rawTime & 0xFFFFFFFFULL) == 0) ? (rawTime >> 32) : rawTime;
+                // Modified time: 4 bytes, after the file size (+0x0E in the 18-byte format, +0x0A in the 14-byte one).
+                const quint64 seconds = readLe32(fileList, offset + (headerSize == 18 ? 14 : 10));
                 if (seconds < MinPlausibleUnix || seconds > MaxPlausibleUnix) {
                     *timesPlausible = false;
                 }
@@ -2097,18 +2096,18 @@ bool ShowcaseAnalyzer::analyzeUltraIso(quint64 baseLba, QSqlDatabase &partitionD
     return enumerateBooticeRoot(startLba, booticeDb, errorMessage);
 }
 
-void ShowcaseAnalyzer::recordPrimaryAreaSectors(quint64 start, quint32 fileSize)
+void ShowcaseAnalyzer::recordPrimaryAreaSectors(quint64 start, quint64 fileSize)
 {
-    const quint32 sectorCount = fileSize > 510 ? quint32((fileSize + 509) / 510) : 1;
-    for (quint32 i = 0; i < sectorCount; ++i) {
+    const quint64 sectorCount = fileSize > 510 ? (fileSize + 509) / 510 : 1;
+    for (quint64 i = 0; i < sectorCount; ++i) {
         m_primarySectors.append(start + i);
     }
 }
 
-void ShowcaseAnalyzer::recordExtendedAreaSectors(quint64 start, quint32 fileSize)
+void ShowcaseAnalyzer::recordExtendedAreaSectors(quint64 start, quint64 fileSize)
 {
-    const quint32 sectorCount = qMax<quint32>(1, quint32((fileSize + (SectorSize - 1)) / SectorSize));
-    for (quint32 i = 0; i < sectorCount; ++i) {
+    const quint64 sectorCount = qMax<quint64>(1, (fileSize + (SectorSize - 1)) / SectorSize);
+    for (quint64 i = 0; i < sectorCount; ++i) {
         m_extendedSectors.append(start + i);
     }
 }
@@ -2389,8 +2388,8 @@ bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint64 baseLb
 
     const quint8 versionMajor = static_cast<quint8>(fbinstVersion & 0x00FF);
     const quint8 versionMinor = static_cast<quint8>((fbinstVersion >> 8) & 0x00FF);
-    const bool has64BitModifiedTime = versionMajor > 1 || (versionMajor == 1 && versionMinor >= 7);
-    const int entryHeaderSize = has64BitModifiedTime ? 18 : 14;
+    const bool has64BitFileSize = versionMajor > 1 || (versionMajor == 1 && versionMinor >= 7);
+    const int entryHeaderSize = has64BitFileSize ? 18 : 14;
 
     int offset = 0;
     while (offset < fileList.size() && static_cast<quint8>(fileList[offset]) != 0) {
@@ -2403,14 +2402,8 @@ bool ShowcaseAnalyzer::analyzeFbinstFileList(ImageReader &reader, quint64 baseLb
 
         const quint8 areaType = static_cast<quint8>(fileList[offset + 1]);
         const quint32 fileStart = readLe32(fileList, offset + 2);
-        const quint32 fileSize = readLe32(fileList, offset + 6);
-        quint64 modifiedTime = has64BitModifiedTime ? readLe64(fileList, offset + 10) : readLe32(fileList, offset + 10);
-        // v1.701 stores the 8-byte modified time with the low dword 0 and the Unix seconds in the
-        // high dword; decode those as seconds = value >> 32.  Any other 8-byte value, and every
-        // 4-byte (v1.607) value, keeps the plain reading.
-        if (has64BitModifiedTime && (modifiedTime & 0xFFFFFFFFULL) == 0) {
-            modifiedTime >>= 32;
-        }
+        const quint64 fileSize = has64BitFileSize ? readLe64(fileList, offset + 6) : quint64(readLe32(fileList, offset + 6));
+        const quint64 modifiedTime = readLe32(fileList, offset + (has64BitFileSize ? 14 : 10));
         if (areaType != 0 && areaType != 1) {
             if (errorMessage) {
                 *errorMessage = QStringLiteral("Corrupted Fbinst file list: invalid data area type %1 at offset %2.")

@@ -471,8 +471,10 @@ class FBBForensicsAnalyzer:
         while offset < len(stream) and stream[offset] != 0:
             if offset + header_size > len(stream):
                 raise ValueError("Fbinst file-list entry header is truncated")
-            area, file_start, file_size = stream[offset + 1], u32(stream, offset + 2), u32(stream, offset + 6)
-            modified = struct.unpack_from("<Q" if header_size == 18 else "<I", stream, offset + 10)[0]
+            area, file_start = stream[offset + 1], u32(stream, offset + 2)
+            # v1.701 (18-byte header): 8-byte size, 4-byte time; v1.607 (14-byte header): 4-byte size and time.
+            file_size = struct.unpack_from("<Q" if header_size == 18 else "<I", stream, offset + 6)[0]
+            modified = u32(stream, offset + (14 if header_size == 18 else 10))
             if area not in (0, 1) or file_size == 0:
                 raise ValueError("Fbinst file-list entry has invalid area type or zero size")
             sectors_used = (file_size + (509 if area == 0 else 511)) // (510 if area == 0 else 512)

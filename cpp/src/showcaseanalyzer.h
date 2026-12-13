@@ -184,8 +184,8 @@ private:
     bool persistBooticeFat32Ranges(const BooticeFat32Info &info, const QByteArray &fat, QSqlDatabase &booticeDb, QString *errorMessage);
     bool scanBooticeDeletedFiles(const BooticeFat32Info &info, const QByteArray &fat, QSqlDatabase &booticeDb, QString *errorMessage);
 
-    void recordPrimaryAreaSectors(quint64 start, quint32 fileSize);
-    void recordExtendedAreaSectors(quint64 start, quint32 fileSize);
+    void recordPrimaryAreaSectors(quint64 start, quint64 fileSize);
+    void recordExtendedAreaSectors(quint64 start, quint64 fileSize);
     bool persistFbinstSectors(QSqlDatabase &fbinstDb, quint64 baseLba, const FbinstHeader &header, quint32 primarySize, quint32 extendedSize, QString *errorMessage);
     bool persistRemainingSectors(QSqlDatabase &fbinstDb, const QVector<quint64> &sectors, const QString &areaType, quint64 areaStart, quint64 areaEnd, QString *errorMessage);
 

@@ -135,7 +135,7 @@ std::optional<qsizetype> findNextStrongSignature(const QByteArray &stream, qsize
     return nearest;
 }
 
-std::optional<qsizetype> findNextSectorAlignedForeignSignature(const QByteArray &stream, qsizetype start, qsizetype limit)
+std::optional<qsizetype> findNextSectorAlignedForeignSignature(const QByteArray &stream, qsizetype start, qsizetype limit, const SectorLayout &layout)
 {
     const QByteArray signatures[] = {
         QByteArray::fromHex("3026B2758E66CF11A6D900AA0062CE6C"),
@@ -158,7 +158,7 @@ std::optional<qsizetype> findNextSectorAlignedForeignSignature(const QByteArray 
 
     qsizetype nearest = -1;
     auto considerHit = [&](qsizetype hit) {
-        if (hit > start && hit < limit && (hit % 512) == 0 && (nearest < 0 || hit < nearest)) {
+        if (hit > start && hit < limit && layout.isSectorStart(quint64(hit)) && (nearest < 0 || hit < nearest)) {
             nearest = hit;
         }
     };
@@ -290,9 +290,9 @@ CarvedFile makeResult(const QByteArray &stream,
     return carved;
 }
 
-std::optional<CarvedFile> carveJpeg(const QByteArray &stream, qsizetype start)
+std::optional<CarvedFile> carveJpeg(const QByteArray &stream, qsizetype start, const SectorLayout &layout)
 {
-    if ((start % 512) != 0) {
+    if (!layout.isSectorStart(quint64(start))) {
         return std::nullopt;
     }
     if (!hasBytes(stream, start, 4)
@@ -566,9 +566,9 @@ std::optional<CarvedFile> carvePng(const QByteArray &stream, qsizetype start)
     return std::nullopt;
 }
 
-std::optional<CarvedFile> carveBmp(const QByteArray &stream, qsizetype start)
+std::optional<CarvedFile> carveBmp(const QByteArray &stream, qsizetype start, const SectorLayout &layout)
 {
-    if ((start % 512) != 0 || !hasBytes(stream, start, 54) || !startsWithAt(stream, start, QByteArrayLiteral("BM"))) {
+    if (!layout.isSectorStart(quint64(start)) || !hasBytes(stream, start, 54) || !startsWithAt(stream, start, QByteArrayLiteral("BM"))) {
         return std::nullopt;
     }
     const quint32 fileSize = readLe32(stream, start + 2);
@@ -884,9 +884,9 @@ std::optional<CarvedFile> carveAsf(const QByteArray &stream, qsizetype start)
         QStringLiteral("Recovered by ASF object-chain parser."));
 }
 
-std::optional<CarvedFile> carveTar(const QByteArray &stream, qsizetype start)
+std::optional<CarvedFile> carveTar(const QByteArray &stream, qsizetype start, const SectorLayout &layout)
 {
-    if ((start % 512) != 0 || !hasBytes(stream, start, 512)) {
+    if (!layout.isSectorStart(quint64(start)) || !hasBytes(stream, start, 512)) {
         return std::nullopt;
     }
 
@@ -1288,7 +1288,7 @@ std::optional<CarvedFile> carveMp3(const QByteArray &stream, qsizetype start)
         QStringLiteral("Recovered by MP3 frame-chain structure carver with trailing tag preservation."));
 }
 
-std::optional<CarvedFile> carveMpeg(const QByteArray &stream, qsizetype start)
+std::optional<CarvedFile> carveMpeg(const QByteArray &stream, qsizetype start, const SectorLayout &layout)
 {
     if (!isMpegStartCode(stream, start)) {
         return std::nullopt;
@@ -1395,7 +1395,7 @@ std::optional<CarvedFile> carveMpeg(const QByteArray &stream, qsizetype start)
     QString validation = sawSequenceEnd
         ? QStringLiteral("MPEG start-code chain, packet lengths, and sequence-end code validated")
         : QStringLiteral("MPEG start-code chain and packet lengths validated");
-    const std::optional<qsizetype> foreignBoundary = findNextSectorAlignedForeignSignature(stream, start, end);
+    const std::optional<qsizetype> foreignBoundary = findNextSectorAlignedForeignSignature(stream, start, end, layout);
     if (foreignBoundary.has_value() && *foreignBoundary > start) {
         end = *foreignBoundary;
         validation += QStringLiteral("; trimmed at next sector-aligned foreign file signature");
@@ -1782,27 +1782,31 @@ struct SignatureCarver::FormatCarver
     QByteArray signature;
     QString type;
     QString extension;
-    std::optional<CarvedFile> (*carve)(const QByteArray &, qsizetype) = nullptr;
+    std::function<std::optional<CarvedFile>(const QByteArray &, qsizetype)> carve;
     bool supportsHeaderFooter = false;
     bool supportsHeaderMax = false;
     bool supportsHeaderLength = false;
     bool supportsFileStructure = true;
 };
 
-QVector<SignatureCarver::FormatCarver> SignatureCarver::carvers()
+QVector<SignatureCarver::FormatCarver> SignatureCarver::carvers(const SectorLayout &layout)
 {
+    // Formats that are accepted only at a sector start need to know where sectors start.
+    const auto aligned = [layout](auto validator) {
+        return [layout, validator](const QByteArray &stream, qsizetype start) { return validator(stream, start, layout); };
+    };
     return {
-        {QStringLiteral("jpg"), QByteArray::fromHex("FFD8FF"), QStringLiteral("JPEG image"), QStringLiteral("jpg"), &carveJpeg, true, true, false, true},
+        {QStringLiteral("jpg"), QByteArray::fromHex("FFD8FF"), QStringLiteral("JPEG image"), QStringLiteral("jpg"), aligned(&carveJpeg), true, true, false, true},
         {QStringLiteral("png"), QByteArray::fromHex("89504E470D0A1A0A"), QStringLiteral("PNG image"), QStringLiteral("png"), &carvePng, true, false, false, true},
         {QStringLiteral("gif87"), QByteArrayLiteral("GIF87a"), QStringLiteral("GIF image"), QStringLiteral("gif"), &carveGif, true, false, false, true},
         {QStringLiteral("gif89"), QByteArrayLiteral("GIF89a"), QStringLiteral("GIF image"), QStringLiteral("gif"), &carveGif, true, false, false, true},
-        {QStringLiteral("bmp"), QByteArrayLiteral("BM"), QStringLiteral("BMP image"), QStringLiteral("bmp"), &carveBmp, false, false, true, true},
+        {QStringLiteral("bmp"), QByteArrayLiteral("BM"), QStringLiteral("BMP image"), QStringLiteral("bmp"), aligned(&carveBmp), false, false, true, true},
         {QStringLiteral("pdf"), QByteArrayLiteral("%PDF"), QStringLiteral("PDF document"), QStringLiteral("pdf"), &carvePdf, true, false, false, true},
         {QStringLiteral("zip"), QByteArray::fromHex("504B0304"), QStringLiteral("ZIP/OOXML archive"), QStringLiteral("zip"), &carveZip, true, false, true, true},
         {QStringLiteral("riff"), QByteArrayLiteral("RIFF"), QStringLiteral("RIFF media"), QStringLiteral("riff"), &carveRiff, true, false, true, true},
         {QStringLiteral("mp4"), QByteArrayLiteral("ftyp"), QStringLiteral("MP4/MOV video"), QStringLiteral("mp4"), &carveIsoBmff, false, false, true, true},
         {QStringLiteral("wmv"), QByteArray::fromHex("3026B2758E66CF11A6D900AA0062CE6C"), QStringLiteral("ASF/WMV media"), QStringLiteral("wmv"), &carveAsf, false, false, true, true},
-        {QStringLiteral("tar"), QByteArrayLiteral("ustar"), QStringLiteral("TAR archive"), QStringLiteral("tar"), &carveTar, true, false, true, true},
+        {QStringLiteral("tar"), QByteArrayLiteral("ustar"), QStringLiteral("TAR archive"), QStringLiteral("tar"), aligned(&carveTar), true, false, true, true},
         {QStringLiteral("tif-le"), QByteArrayLiteral("II*\0"), QStringLiteral("TIFF image"), QStringLiteral("tif"), &carveTiff, false, false, true, true},
         {QStringLiteral("tif-be"), QByteArrayLiteral("MM\0*"), QStringLiteral("TIFF image"), QStringLiteral("tif"), &carveTiff, false, false, true, true},
         {QStringLiteral("pcx"), QByteArray(1, char(0x0A)), QStringLiteral("PCX image"), QStringLiteral("pcx"), &carvePcx, false, false, true, true},
@@ -1813,17 +1817,17 @@ QVector<SignatureCarver::FormatCarver> SignatureCarver::carvers()
         {QStringLiteral("wim"), QByteArrayLiteral("MSWIM\0\0\0"), QStringLiteral("WIM image"), QStringLiteral("wim"), &carveWim, false, false, true, true},
         {QStringLiteral("mp3-id3"), QByteArrayLiteral("ID3"), QStringLiteral("MP3 audio"), QStringLiteral("mp3"), &carveMp3, true, true, true, true},
         {QStringLiteral("mp3-frame"), QByteArray::fromHex("FF"), QStringLiteral("MP3 audio"), QStringLiteral("mp3"), &carveMp3, true, true, false, true},
-        {QStringLiteral("mpeg-pack"), QByteArray::fromHex("000001BA"), QStringLiteral("MPEG video"), QStringLiteral("mpg"), &carveMpeg, true, false, false, true},
-        {QStringLiteral("mpeg-seq"), QByteArray::fromHex("000001B3"), QStringLiteral("MPEG video"), QStringLiteral("mpg"), &carveMpeg, true, false, false, true},
+        {QStringLiteral("mpeg-pack"), QByteArray::fromHex("000001BA"), QStringLiteral("MPEG video"), QStringLiteral("mpg"), aligned(&carveMpeg), true, false, false, true},
+        {QStringLiteral("mpeg-seq"), QByteArray::fromHex("000001B3"), QStringLiteral("MPEG video"), QStringLiteral("mpg"), aligned(&carveMpeg), true, false, false, true},
         {QStringLiteral("flv"), QByteArrayLiteral("FLV"), QStringLiteral("FLV video"), QStringLiteral("flv"), &carveFlv, false, false, true, true},
         {QStringLiteral("au"), QByteArrayLiteral(".snd"), QStringLiteral("AU audio"), QStringLiteral("au"), &carveAu, false, true, true, true}
     };
 }
 
-QVector<SignatureCarver::CarveCandidate> SignatureCarver::scanCandidates(const QByteArray &stream, qsizetype scanStride, qsizetype windowStart, qsizetype windowEnd)
+QVector<SignatureCarver::CarveCandidate> SignatureCarver::scanCandidates(const QByteArray &stream, qsizetype scanStride, qsizetype windowStart, qsizetype windowEnd, const SectorLayout &layout)
 {
     QVector<CarveCandidate> candidates;
-    const QVector<FormatCarver> availableCarvers = carvers();
+    const QVector<FormatCarver> availableCarvers = carvers(layout);
     const qsizetype step = std::max<qsizetype>(1, scanStride);
     const qsizetype boundedStart = std::max<qsizetype>(0, windowStart);
     const qsizetype boundedEnd = std::min<qsizetype>(stream.size(), windowEnd);
@@ -1855,7 +1859,7 @@ QVector<SignatureCarver::CarveCandidate> SignatureCarver::scanCandidates(const Q
         qsizetype hit = stream.indexOf(carver.signature, boundedStart);
         if (carver.family == QStringLiteral("mpeg-pack") || carver.family == QStringLiteral("mpeg-seq")) {
             while (hit >= 0 && hit < boundedEnd) {
-                if ((hit % 512) == 0) {
+                if (layout.isSectorStart(quint64(hit))) {
                     appendCandidate(hit, carver.family);
                     if (carver.carve) {
                         const std::optional<CarvedFile> parsed = carver.carve(stream, hit);
@@ -1894,7 +1898,12 @@ QVector<SignatureCarver::CarveCandidate> SignatureCarver::scanCandidates(const Q
         ustarHit = stream.indexOf(QByteArrayLiteral("ustar"), ustarHit + 1);
     }
 
-    for (qsizetype offset = boundedStart; offset < boundedEnd; offset += step) {
+    // Streams with a 510-byte part step from sector start to sector start; 512-byte streams keep the caller's stride.
+    const auto nextOffset = [&](qsizetype offset) {
+        return layout.primaryBytes == 0 ? offset + step : qsizetype(layout.nextSectorStart(quint64(offset) + 1));
+    };
+    const qsizetype firstOffset = layout.primaryBytes == 0 ? boundedStart : qsizetype(layout.nextSectorStart(quint64(boundedStart)));
+    for (qsizetype offset = firstOffset; offset < boundedEnd; offset = nextOffset(offset)) {
         for (const FormatCarver &carver : availableCarvers) {
             if (carver.family == QStringLiteral("tar")) {
                 if (hasBytes(stream, offset, 512) && parseTarHeaderSize(stream.mid(offset, 512)).has_value()) {
@@ -1948,10 +1957,11 @@ QVector<CarvedFile> SignatureCarver::carve(const QByteArray &stream, qsizetype s
     return carve(stream, scanStride, logicalBaseOffset, LogCallback());
 }
 
-QVector<CarvedFile> SignatureCarver::carve(const QByteArray &stream, qsizetype scanStride, quint64 logicalBaseOffset, const LogCallback &logCallback) const
+QVector<CarvedFile> SignatureCarver::carve(const QByteArray &stream, qsizetype scanStride, quint64 logicalBaseOffset, const LogCallback &logCallback, quint64 primaryBytes) const
 {
+    const SectorLayout layout{primaryBytes, logicalBaseOffset};
     QVector<CarvedFile> results;
-    const QVector<FormatCarver> availableCarvers = carvers();
+    const QVector<FormatCarver> availableCarvers = carvers(layout);
     constexpr qsizetype WindowBytes = qsizetype(256) * 1024 * 1024;
     const unsigned int hardwareThreads = std::thread::hardware_concurrency();
     const int maxParallelTasks = std::max(1, std::min<int>(int(hardwareThreads == 0 ? 2 : hardwareThreads), 4));
@@ -2043,7 +2053,7 @@ QVector<CarvedFile> SignatureCarver::carve(const QByteArray &stream, qsizetype s
 
     for (qsizetype windowStart = 0; windowStart < stream.size(); windowStart += WindowBytes) {
         const qsizetype windowEnd = std::min<qsizetype>(stream.size(), windowStart + WindowBytes);
-        QVector<CarveCandidate> windowCandidates = scanCandidates(stream, scanStride, windowStart, windowEnd);
+        QVector<CarveCandidate> windowCandidates = scanCandidates(stream, scanStride, windowStart, windowEnd, layout);
         log(QStringLiteral("  Carver window %1-%2 bytes: %3 signature candidates detected.")
                 .arg(formatOffset(logicalBaseOffset + quint64(windowStart)))
                 .arg(formatOffset(logicalBaseOffset + quint64(windowEnd == 0 ? 0 : windowEnd - 1)))
@@ -2108,11 +2118,12 @@ QVector<CarvedFile> SignatureCarver::carve(const QByteArray &stream, qsizetype s
     return results;
 }
 
-QVector<CarveCandidateInfo> SignatureCarver::scan(const QByteArray &stream, qsizetype scanStride, quint64 logicalBaseOffset) const
+QVector<CarveCandidateInfo> SignatureCarver::scan(const QByteArray &stream, qsizetype scanStride, quint64 logicalBaseOffset, quint64 primaryBytes) const
 {
     QVector<CarveCandidateInfo> infos;
-    const QVector<FormatCarver> availableCarvers = carvers();
-    const QVector<CarveCandidate> candidates = scanCandidates(stream, scanStride, 0, stream.size());
+    const SectorLayout layout{primaryBytes, logicalBaseOffset};
+    const QVector<FormatCarver> availableCarvers = carvers(layout);
+    const QVector<CarveCandidate> candidates = scanCandidates(stream, scanStride, 0, stream.size(), layout);
     for (const CarveCandidate &candidate : candidates) {
         auto carverIt = std::find_if(availableCarvers.begin(), availableCarvers.end(), [&](const FormatCarver &carver) {
             return carver.family == candidate.family;
@@ -2131,13 +2142,13 @@ QVector<CarveCandidateInfo> SignatureCarver::scan(const QByteArray &stream, qsiz
     return infos;
 }
 
-std::optional<CarvedFile> SignatureCarver::validate(const QByteArray &stream, const CarveCandidateInfo &candidate) const
+std::optional<CarvedFile> SignatureCarver::validate(const QByteArray &stream, const CarveCandidateInfo &candidate, quint64 logicalBaseOffset, quint64 primaryBytes) const
 {
     if (candidate.logicalOffset > quint64(std::numeric_limits<qsizetype>::max())) {
         return std::nullopt;
     }
     const qsizetype offset = qsizetype(candidate.logicalOffset);
-    const QVector<FormatCarver> availableCarvers = carvers();
+    const QVector<FormatCarver> availableCarvers = carvers(SectorLayout{primaryBytes, logicalBaseOffset});
     auto carverIt = std::find_if(availableCarvers.begin(), availableCarvers.end(), [&](const FormatCarver &carver) {
         return carver.family == candidate.family;
     });

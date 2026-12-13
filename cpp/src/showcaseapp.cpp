@@ -1654,7 +1654,7 @@ void ShowcaseApp::carveFbinstRemainingSectors()
                 .arg(qMax<qint64>(0, bytesToRead - primaryBytes)));
             QVector<CarvedFile> windowFiles = carver.carve(windowData, scanStride, quint64(readOffset), [this](const QString &message) {
                 appendLog(message);
-            });
+            }, range.areaType == QStringLiteral("Primary") ? quint64(logicalSize) : 0);
             const quint64 primaryEnd = quint64(readOffset + primaryBytes);
             const int beforeTrimCount = windowFiles.size();
             for (int i = windowFiles.size() - 1; i >= 0; --i) {

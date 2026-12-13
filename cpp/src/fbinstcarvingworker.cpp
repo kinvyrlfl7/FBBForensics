@@ -755,6 +755,13 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
                 : qsizetype(ShowcaseAnalyzer::SectorSize);
             QVector<CarvedFile> carvedFiles;
             const qint64 logicalSize = logical.size();
+            // Bytes at the front of the logical image that hold 510 bytes per sector (see buildLogicalImage).
+            quint64 primaryBytesInImage = 0;
+            if (range.areaType == QStringLiteral("Primary")) {
+                primaryBytesInImage = quint64(logicalSize);
+            } else if (range.areaType == QStringLiteral("Combined") && range.primarySectorCount > range.startSector) {
+                primaryBytesInImage = (range.primarySectorCount - range.startSector) * 510;
+            }
             const int totalWindows = qMax(1, int((logicalSize + CarvingScanWindowBytes - 1) / CarvingScanWindowBytes));
             int windowNumber = 0;
             for (qint64 readOffset = 0; readOffset < logicalSize; readOffset += CarvingScanWindowBytes) {
@@ -799,7 +806,7 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
                     .arg(scanStride)
                     .arg(qMax<qint64>(0, bytesToRead - primaryBytes)));
                 QVector<CarvedFile> windowFiles;
-                const QVector<CarveCandidateInfo> candidates = carver.scan(windowData, scanStride, quint64(readOffset));
+                const QVector<CarveCandidateInfo> candidates = carver.scan(windowData, scanStride, quint64(readOffset), primaryBytesInImage);
                 benchmarkItems += quint64(candidates.size());
                 log(QStringLiteral("Candidate index complete: range=%1 window=%2/%3 candidates=%4")
                     .arg(name)
@@ -829,7 +836,7 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
                         continue;
                     }
                     localCandidate.logicalOffset -= quint64(readOffset);
-                    std::optional<CarvedFile> carved = carver.validate(windowData, localCandidate);
+                    std::optional<CarvedFile> carved = carver.validate(windowData, localCandidate, quint64(readOffset), primaryBytesInImage);
                     qint64 validationBaseOffset = readOffset;
                     const quint64 localOffset = localCandidate.logicalOffset;
                     const bool candidateNearWindowTail = localOffset + quint64(CarvingScanOverlapBytes) >= quint64(windowData.size());
@@ -845,7 +852,7 @@ FbinstCarvingWorker::Result FbinstCarvingWorker::run(const ProgressCallback &pro
                             if (retryData.size() == retryBytes) {
                                 CarveCandidateInfo retryCandidate = localCandidate;
                                 retryCandidate.logicalOffset = 0;
-                                std::optional<CarvedFile> retryCarved = carver.validate(retryData, retryCandidate);
+                                std::optional<CarvedFile> retryCarved = carver.validate(retryData, retryCandidate, quint64(retryOffset), primaryBytesInImage);
                                 if (retryCarved.has_value()) {
                                     carved = retryCarved;
                                     validationBaseOffset = retryOffset;
