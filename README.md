@@ -9,5 +9,5 @@ independently runnable projects.
 | Python | [`python/`](python/README.md) | Read-only V2 detection, SQLite case records, and hidden-area extraction CLI |
 
 The scripts that reproduce the manuscript's adversarial-corpus results are in
-[`Review/`](Review/README.md). The C/C++ project carries its own physical
+[`experiments/`](experiments/README.md). The C/C++ project carries its own physical
 `cpp/third-party` dependency snapshot; it is not a link to another project.

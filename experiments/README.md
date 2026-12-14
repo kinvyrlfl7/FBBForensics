@@ -1,4 +1,4 @@
-# Review: scripts for the manuscript's adversarial-corpus results
+# experiments: scripts for the manuscript's adversarial-corpus results
 
 These scripts reproduce the results of the FSI:DI manuscript that were measured on
 the adversarial-corpus base images: the perturbation experiment (Table 16) and the
@@ -14,12 +14,12 @@ output directory and analyzed there.
 
 | File | Manuscript result | What it does |
 |---|---|---|
-| `dataset_gen/run_e1_cpp_cli.py` | Table 16, condition rows (clean, A1–A7, A2A5, A3A5, A3A6, A3A7), columns F and B | Applies each condition to the 8 FbinstTool and 8 Bootice base images and runs `FBBForensicsCLI analyze` on the result. A run counts as detected when the expected tool's candidate is `Confirmed`. |
-| `dataset_gen/run_d0d3_current_numbering.py` | Table 16, rows D0–D3 | Applies the same conditions in memory and evaluates the four rule variants in `af_dataset/detector.py`. Evasion recall is taken over A1, A2, A3, A4 and A6 (denominator 40 per tool). |
-| `dataset_gen/af_dataset/` | — | Rule variants D0–D3 (`detector.py`) and the on-disk offsets they use (`structures.py`). |
-| `dataset_gen/run_e7_capacity_extension.py` | Table 14(b), FbinstTool extraction and carving columns | Analyzes each base image, compares the detected hidden-area start and size with the provisioned configuration, then extracts (metadata present) or carves (metadata deleted) the FbinstTool files and checks each file's MD5. For Bootice images it runs the same delegation as `run_e3_delegation.py`. |
-| `dataset_gen/run_e3_delegation.py` | Table 14(b), Bootice delegation column; Section 7.4 | Extracts the Bootice hidden FAT32 volume of each metadata-present image as a raw file and runs The Sleuth Kit on it: `fsstat` (file-system type), `fls` (file listing) and `icat` (file export), then checks each file's MD5. |
-| `dataset_gen/cfreds_31_md5.csv` | Section 6, the 31 NIST CFReDS files | File name, size and MD5 of the 31 original files; the reference for every MD5 check above. |
+| `run_e1_cpp_cli.py` | Table 16, condition rows (clean, A1–A7, A2A5, A3A5, A3A6, A3A7), columns F and B | Applies each condition to the 8 FbinstTool and 8 Bootice base images and runs `FBBForensicsCLI analyze` on the result. A run counts as detected when the expected tool's candidate is `Confirmed`. |
+| `run_d0d3_current_numbering.py` | Table 16, rows D0–D3 | Applies the same conditions in memory and evaluates the four rule variants in `af_dataset/detector.py`. Evasion recall is taken over A1, A2, A3, A4 and A6 (denominator 40 per tool). |
+| `af_dataset/` | — | Rule variants D0–D3 (`detector.py`) and the on-disk offsets they use (`structures.py`). |
+| `run_e7_capacity_extension.py` | Table 14(b), FbinstTool extraction and carving columns | Analyzes each base image, compares the detected hidden-area start and size with the provisioned configuration, then extracts (metadata present) or carves (metadata deleted) the FbinstTool files and checks each file's MD5. For Bootice images it runs the same delegation as `run_e3_delegation.py`. |
+| `run_e3_delegation.py` | Table 14(b), Bootice delegation column; Section 7.4 | Extracts the Bootice hidden FAT32 volume of each metadata-present image as a raw file and runs The Sleuth Kit on it: `fsstat` (file-system type), `fls` (file listing) and `icat` (file export), then checks each file's MD5. |
+| `cfreds_31_md5.csv` | Section 6, the 31 NIST CFReDS files | File name, size and MD5 of the 31 original files; the reference for every MD5 check above. |
 
 The other results were produced by run drivers that are kept with their result
 records in the dataset, under `scripts/analysis/`. These are the RQ1 runs on P1–P4
@@ -51,7 +51,7 @@ their metadata deleted. The FAT16 images in the same folder are not used here.
 
 ## Running
 
-Run from `Review/dataset_gen`. Replace `<images>`, `<cli>` and `<tsk-bin>` with the
+Run from `experiments/`. Replace `<images>`, `<cli>` and `<tsk-bin>` with the
 image folder, the path of `FBBForensicsCLI.exe` and The Sleuth Kit `bin` folder.
 
 ```
