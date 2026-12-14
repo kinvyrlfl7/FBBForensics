@@ -131,7 +131,7 @@ def perturb(tool: str, prefix: bytes, name: str) -> tuple[bytes, int, str]:
 def required_sectors(tool: str, clean_prefix: bytes, shift: int) -> int:
     """Logical size the fixture must expose.
 
-    The V2 detector validates the *normal* MBR partition entry against the image
+    The CLI validates the *normal* MBR partition entry against the image
     size as well as the hidden area, so a fixture sized to the hidden area alone
     makes every in-range check fail on an otherwise untouched image.  Take the
     farthest end of either region.
@@ -196,12 +196,12 @@ def aggregate_cell(values: list[str]) -> str:
 
 
 def write_report(out_dir: Path, rows: list[dict[str, object]]) -> None:
-    payload = {"runner": "C++ V2 FBBForensicsCLI", "rows": rows}
-    (out_dir / "e1_cpp_summary.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = {"runner": "FBBForensicsCLI", "rows": rows}
+    (out_dir / "perturbation_cli.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     lines = [
-        "# E1 C++ V2 Native CLI Results", "",
+        "# CLI results under the perturbation conditions", "",
         "Each case was analyzed by `cpp/bin/Release/FBBForensicsCLI.exe` using a sparse raw fixture generated from a read-only 8 MiB E01 prefix.",
-        "The cells are the CLI's final states; the D0--D3 rule variants come from run_d0d3_current_numbering.py.", "",
+        "The cells are the CLI's final states; the D0--D3 rule variants come from perturbation_rule_variants.py.", "",
     ]
     for tool in ("FbinstTool", "Bootice/EasyBoot"):
         group = [row for row in rows if row["tool"] == tool]
@@ -215,7 +215,7 @@ def write_report(out_dir: Path, rows: list[dict[str, object]]) -> None:
             lines.append(f"| {mutation} | {subset[0]['label']} | {aggregate_cell([str(row['result']) for row in subset])} | {dumps} |")
         lines.append("")
     lines.extend(["## Interpretation", "", "`Confirmed` requires both tool-specific structure chains to validate. Other states are retained as forensic evidence and are not treated as confirmation."])
-    (out_dir / "e1_cpp_matrix.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_dir / "perturbation_cli.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> int:
