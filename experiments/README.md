@@ -22,7 +22,7 @@ output directory and analyzed there.
 | `cfreds_31_md5.csv` | Section 6, the 31 NIST CFReDS files | File name, size and MD5 of the 31 original files; the reference for every MD5 check above. |
 
 The other results were produced by run drivers that are kept with their result
-records in the dataset, under `scripts/analysis/`. These are the RQ1 runs on P1–P4
+records in the dataset archive `scripts.zip`, under `scripts/analysis/`. These are the RQ1 runs on P1–P4
 and N1–N10 (`RQ1_config_rerun/`), the aligned-collision cases (`X1X3/`) and the
 Path A/B rows of Table 16 (`AB/`). Those drivers contain the paths of the
 measurement host.
@@ -38,8 +38,14 @@ measurement host.
 
 ## Input images
 
-All five scripts read the 16 adversarial-corpus base images from the dataset folder
-`images/extraction_carving/`:
+The images are in the FBBForensics Evaluation Dataset, shared as eight ZIP archives
+at <https://drive.google.com/drive/folders/1F9EHNnFvP5mcEiTUeG7xhGRltmdWcQZp>.
+These scripts need only `images_extraction_carving.zip` (4.65 GB; SHA-256
+`82cfe22acfeca64ac8e80d23e79b25e5fc496c8515dd34c686eb8e5f0b411556`, also listed in
+`SHA256SUMS_archives.txt` beside the archives). It extracts to
+`images/extraction_carving/`; pass that folder as `--images` (`--src` for
+`run_e3_delegation.py`). All four scripts read the 16 adversarial-corpus base images
+in it:
 
 ```
 Fbinst_{4,64,128,256}GB_{Extract,Carving}.E01

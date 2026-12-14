@@ -24,9 +24,11 @@ the CLI built from `cpp/`:
 | `run_e7_capacity_extension.py` | Table 14(b): FbinstTool extraction and carving at 4, 64, 128 and 256 GB |
 | `run_e3_delegation.py` | Table 14(b) and Section 7.4: Bootice hidden volume handed to The Sleuth Kit |
 
-The input images come from the evaluation dataset (`images/extraction_carving/`),
-and `cfreds_31_md5.csv` gives the MD5 of the 31 original files every recovered file
-is checked against. Requirements, options, outputs and disk-space needs are in
+The input images are in the FBBForensics Evaluation Dataset, shared as eight ZIP
+archives at <https://drive.google.com/drive/folders/1F9EHNnFvP5mcEiTUeG7xhGRltmdWcQZp>.
+The scripts need only `images_extraction_carving.zip`, which extracts to
+`images/extraction_carving/`. `cfreds_31_md5.csv` gives the MD5 of the 31 original
+files every recovered file is checked against. Requirements, options, outputs and disk-space needs are in
 [`experiments/README.md`](experiments/README.md). Run drivers for the other results
 (RQ1 runs, aligned collisions, Path A/B) are kept with their result records in the
-dataset under `scripts/analysis/`.
+dataset archive `scripts.zip`, under `scripts/analysis/`.
