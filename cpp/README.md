@@ -62,20 +62,20 @@ This project requires The Sleuth Kit (`libtsk`). Update the following properties
 - `TskLibraryDir`: the Release directory containing `libtsk.lib`
 - `TskDebugLibraryDir`: the Debug directory containing `libtsk.lib`
 
-The default values use the physical `third-party\sleuthkit` directory under this C/C++ project root. It contains a local dependency snapshot, not a symbolic link to the original project. Keep that directory when copying or archiving `cpp`.
+The default values point to `third-party\sleuthkit` under this C/C++ project root.
 
 ## Additional Dependencies
 
-The V2 directory already contains the following local binary dependency snapshot:
+The native libraries are not included in this repository. The project files expect them under `third-party` in this C/C++ project root:
 
-- The Sleuth Kit (`libtsk`) Debug and Release builds
-- libewf (Debug and Release) for EWF/E01 forensic image support
-- zlib Debug and Release libraries and DLLs
-- bzip2 Debug and Release libraries
+- `third-party\sleuthkit`: The Sleuth Kit source tree with its Windows build (`win32\x64\Debug_NoLibs`, `win32\x64\Release_NoLibs`)
+- `third-party\sleuthkit\win32\packages\sleuthkit-libewf.20130416.0.0`: libewf, for EWF/E01 image support
+- `third-party\sleuthkit\win32\packages\zlib_native.1.2.11`: zlib
+- `third-party\bzip2`: bzip2 (`include`, `lib\x64\Debug`, `lib\x64\Release`)
 
-Install Qt 6.10.2 MSVC 2022 x64 separately, then set `QtInstallDir` in `FBBForensics.props` when it differs from the default path. Test images, recovered files, and case SQLite databases remain local analysis data.
+The CLI project reads this location from the `ThirdPartyRoot` property. Install Qt 6.10.2 MSVC 2022 x64 separately, then set `QtInstallDir` in `FBBForensics.props` when it differs from the default path.
 
-`FBBForensics.props` explicitly disables Visual Studio's optional vcpkg integration because all required native forensic libraries are resolved from V2's local `third-party` snapshot.
+`FBBForensics.props` disables Visual Studio's optional vcpkg integration because the native libraries are taken from `third-party`.
 
 ## Output Database Layout
 
@@ -107,18 +107,8 @@ Use `Carve Remaining Sectors` from the `Fbinst Remaining Sectors` view to carve 
 - The application requests administrator privileges when launched from Visual Studio 2022.
 - Output is written only to the selected output directory and consists of SQLite databases and extracted/recovered files.
 
-## GitHub Storage Policy
-
-The `.gitignore` file excludes files that should not be committed:
-
-- Build output: `.vs`, `bin`, `obj`, `out`
-- Analysis output: `partition.db`, `bootice.db`, `fbinsttool.db`, WAL/SHM files
-- Evidence and test images: `*.001`, `*.dd`
-- Recovered files: `ExtractResult_*`, `fbinsttool_carving`
-- Large binary dependencies and tools: `third-party`, `testdisk-7.2`, `testdisk-*.zip`. The physical V2 dependency snapshot is intentionally ignored by standard Git commits because it contains large binary artifacts; preserve it when transferring the V2 directory, or publish it through an approved binary/LFS release channel.
-
 ## Notes
 
 - Bootice partition and file-system parsing is performed through `libtsk`; image bytes are read through the input backends described in "Supported Input Types" (E01 via `libewf`, raw images and physical drives via direct file/device access).
-- Debug builds use `/MTd`, and Release builds use `/MT` to match the current local `libtsk.lib` build configuration.
+- Debug builds use `/MTd`, and Release builds use `/MT` to match the `libtsk.lib` build configuration.
 - Debug builds copy `qsqlited.dll`; Release builds copy `qsqlite.dll`.

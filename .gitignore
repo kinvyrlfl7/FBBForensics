@@ -54,9 +54,7 @@ tools/bin/
 tools/*.log
 *.obj
 cpp/tools/external/
-Review/dataset_gen/out/
-Review/cli*_help_*.txt
-Review/verification/
+experiments/out/
 
 # OS/editor noise
 Thumbs.db

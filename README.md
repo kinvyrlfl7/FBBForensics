@@ -8,8 +8,9 @@ independently runnable projects.
 | C/C++ / Qt | [`cpp/`](cpp/README.md) | Visual Studio 2022 GUI, native CLI, full extraction, and carving workflows |
 | Python | [`python/`](python/README.md) | Read-only V2 detection, SQLite case records, and hidden-area extraction CLI |
 
-The C/C++ project carries its own physical `cpp/third-party` dependency snapshot;
-it is not a link to another project.
+The native libraries the C/C++ project links against (The Sleuth Kit, libewf, zlib,
+bzip2) are not in the repository; [`cpp/README.md`](cpp/README.md) lists where the
+project expects them.
 
 ## Experiments
 
