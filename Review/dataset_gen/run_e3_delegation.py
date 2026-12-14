@@ -1,8 +1,16 @@
-"""Run the E3 Bootice delegation check without modifying evidence or the GUI app."""
+"""Bootice delegation check (Section 7.4).
+
+The released CLI extracts the Bootice hidden FAT32 volume of each metadata-present
+base image as a raw file; The Sleuth Kit then recognizes the file system
+(fsstat), lists the root directory (fls) and exports every file (icat), and each
+exported file is compared by MD5 with the original.  Source images are hashed
+before and after the run.
+"""
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -14,10 +22,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TSK_BIN = ROOT / "tools" / "external" / "sleuthkit-4.14.0-win32" / "bin"
-FLS = TSK_BIN / "fls.exe"
-ICAT = TSK_BIN / "icat.exe"
-FSSTAT = TSK_BIN / "fsstat.exe"
 
 
 def sha256(path: Path) -> str:
@@ -60,6 +64,20 @@ def original_hashes(root: Path) -> dict[str, str]:
     if not hashes:
         raise RuntimeError(f"No original files found: {root}")
     return hashes
+
+
+def truth_csv(path: Path) -> dict[str, str]:
+    """Original-file MD5 values from a CSV with columns file, bytes, md5."""
+    with path.open(newline="", encoding="utf-8") as stream:
+        hashes = {row["file"].lower(): row["md5"].lower() for row in csv.DictReader(stream)}
+    if not hashes:
+        raise RuntimeError(f"No rows in {path}")
+    return hashes
+
+
+def tsk_version(fls: Path) -> str:
+    completed = subprocess.run([str(fls), "-V"], capture_output=True, text=True, check=False)
+    return (completed.stdout or completed.stderr).strip() or "unknown"
 
 
 def root_files(fls_output: str) -> list[tuple[str, str]]:
@@ -124,18 +142,24 @@ def main() -> int:
     parser.add_argument("--src", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cli", type=Path, default=ROOT / "cpp" / "bin" / "Release" / "FBBForensicsCLI.exe")
-    parser.add_argument("--original-root", type=Path, default=Path(r"E:\Codex\Projects\ShowcaseQt\FileCarving_TestImages\Original_Files"))
+    parser.add_argument("--tsk-bin", required=True, type=Path, help="The Sleuth Kit bin directory (fls.exe, icat.exe, fsstat.exe)")
+    parser.add_argument("--only", default="", help="Substring filter on the image stem, e.g. 128GB")
+    originals = parser.add_mutually_exclusive_group(required=True)
+    originals.add_argument("--truth", type=Path, help="CSV of the original files (file, bytes, md5), e.g. cfreds_31_md5.csv")
+    originals.add_argument("--original-root", type=Path, help="Directory holding the original files")
     args = parser.parse_args()
 
+    FLS, ICAT, FSSTAT = (args.tsk_bin / name for name in ("fls.exe", "icat.exe", "fsstat.exe"))
     if not args.cli.is_file() or not all(path.is_file() for path in (FLS, ICAT, FSSTAT)):
-        raise RuntimeError("The Release CLI or pinned TSK executables are unavailable")
-    images = sorted(path for path in args.src.glob("Bootice_*.E01") if path.is_file())
-    if len(images) != 8:
-        raise RuntimeError(f"Expected eight Bootice E01 images, found {len(images)}")
+        raise RuntimeError("The CLI or the TSK executables are unavailable")
+    images = sorted(path for path in args.src.glob("Bootice_*_Extract.E01") if path.is_file() and args.only in path.stem)
+    if not images:
+        raise RuntimeError(f"No Bootice_*_Extract.E01 image matched in {args.src}")
+    tsk = tsk_version(FLS)
 
-    original = original_hashes(args.original_root)
+    original = truth_csv(args.truth) if args.truth else original_hashes(args.original_root)
     source_hashes_before = {path.name: sha256(path) for path in images}
-    main_cpp = ROOT / "src" / "main.cpp"
+    main_cpp = ROOT / "cpp" / "src" / "main.cpp"
     main_cpp_hash_before = sha256(main_cpp)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -230,13 +254,13 @@ def main() -> int:
         "",
         "## Scope",
         "",
-        "All eight BPB-evasion Bootice E01 images in `C:\\Test_Images\\V2` were included. No target image was excluded. FBBForensics Release CLI extracted each validated hidden FAT32 volume as a raw/dd file without modifying the source evidence. The Sleuth Kit 4.14.0 was then run against each extracted raw/dd file.",
+        f"Images: {', '.join(path.name for path in images)} (from `{args.src}`). FBBForensics CLI extracted each validated hidden FAT32 volume as a raw/dd file without modifying the source evidence. The Sleuth Kit ({tsk}) was then run against each extracted raw/dd file.",
         "",
         "## The Sleuth Kit measured results",
         "",
         markdown_table(result_rows, ["Bootice E01", "FBB raw/dd extraction", "TSK FAT32 recognition", "TSK root-file listing", "TSK extracted-file MD5 matches"]),
         "",
-        "MD5 comparison uses the proposal-tool original-file manifest at `FileCarving_TestImages/Original_Files`. Each raw/dd image is 1,048,576,000 bytes, derived from start LBA 256 and 2,048,000 sectors.",
+        f"MD5 comparison uses `{args.truth or args.original_root}`. Each raw/dd image is 1,048,576,000 bytes, derived from start LBA 256 and 2,048,000 sectors.",
         "",
         gui_forms(images),
         "",
@@ -255,7 +279,7 @@ The contribution-region samples provide no detected region for the six-tool comp
 """
     (args.out / "e3_capability_matrix.md").write_text(capability, encoding="utf-8")
 
-    benchmark_rows = existing_benchmark_rows(ROOT)
+    benchmark_rows = existing_benchmark_rows(args.out / 'work')
     runtime_lines = [
         "# E3 Runtime Notes",
         "",
@@ -285,7 +309,7 @@ The contribution-region samples provide no detected region for the six-tool comp
         "excluded_targets": [],
         "source_sha256": source_hashes_after,
         "main_cpp_sha256": main_cpp_hash_before,
-        "tsk_version": "4.14.0",
+        "tsk_version": tsk,
         "results": results,
         "self_validation": {
             "no_six_tool_ranking": True,

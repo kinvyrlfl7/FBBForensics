@@ -1,4 +1,4 @@
-"""Unified single-path D0--D3 detector for FbinstTool and Bootice E1 tests."""
+"""Single-path D0--D3 rule variants for FbinstTool and Bootice (Table 16, rows D0--D3)."""
 
 from __future__ import annotations
 

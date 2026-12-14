@@ -1,13 +1,9 @@
-"""Re-aggregate the D0--D3 detector-rule ablation on the current perturbation set.
+"""Rule variants D0--D3 on the perturbed adversarial corpus (Table 16, rows D0--D3).
 
-`run_e1_real.py` predates the A3 condition (zero *every* repeated signature) and
-still uses the older perturbation numbering, so its ladder denominator is 32.
-The released-tool measurement in `run_e1_cpp_cli.py` covers five function-preserving
-conditions (denominator 40).  This driver runs the same D0--D3 detectors over the
-current nine perturbations so both analyses share one denominator.
-
-Detectors are reused unchanged from `af_dataset`; only the perturbation
-definitions are restated here, matching `run_e1_cpp_cli.py` byte for byte.
+The first 8 MiB of each base image is read with pyewf, every perturbation is
+applied in memory exactly as in `run_e1_cpp_cli.py`, and the four rule variants
+in `af_dataset.detector` are evaluated on the result.  Evasion recall is taken
+over A1, A2, A3, A4 and A6 (denominator 40 per tool).
 """
 
 from __future__ import annotations
@@ -37,7 +33,7 @@ DEEP_PLACEMENT_SECTORS = 64 * 1024 * 1024 // SECTOR
 DENOMINATOR = ("A1", "A2", "A3", "A4", "A6")
 
 FBINST_IMAGES = (
-    "Fbinst_4GB_Extract.E01", "Fbinst_4GB_Carving.E01", "Fbinbst_64GB_Extract.E01", "Fbinst_64GB_Carving.E01",
+    "Fbinst_4GB_Extract.E01", "Fbinst_4GB_Carving.E01", "Fbinst_64GB_Extract.E01", "Fbinst_64GB_Carving.E01",
     "Fbinst_128GB_Extract.E01", "Fbinst_128GB_Carving.E01", "Fbinst_256GB_Extract.E01", "Fbinst_256GB_Carving.E01",
 )
 BOOTICE_IMAGES = (

@@ -1,0 +1,89 @@
+# Review: scripts for the manuscript's adversarial-corpus results
+
+These scripts reproduce the results of the FSI:DI manuscript that were measured on
+the adversarial-corpus base images: the perturbation experiment (Table 16) and the
+file-level results across capacities (Table 14(b)). They take their input images
+from the evaluation dataset and run the CLI built from [`cpp/`](../cpp/README.md)
+at the same tag.
+
+The E01 images are only read. Perturbations are applied to an in-memory copy of
+the first 8 MiB of each image; the result is written to a sparse raw file in the
+output directory and analyzed there.
+
+## Contents
+
+| File | Manuscript result | What it does |
+|---|---|---|
+| `dataset_gen/run_e1_cpp_cli.py` | Table 16, condition rows (clean, A1–A7, A2A5, A3A5, A3A6, A3A7), columns F and B | Applies each condition to the 8 FbinstTool and 8 Bootice base images and runs `FBBForensicsCLI analyze` on the result. A run counts as detected when the expected tool's candidate is `Confirmed`. |
+| `dataset_gen/run_d0d3_current_numbering.py` | Table 16, rows D0–D3 | Applies the same conditions in memory and evaluates the four rule variants in `af_dataset/detector.py`. Evasion recall is taken over A1, A2, A3, A4 and A6 (denominator 40 per tool). |
+| `dataset_gen/af_dataset/` | — | Rule variants D0–D3 (`detector.py`) and the on-disk offsets they use (`structures.py`). |
+| `dataset_gen/run_e7_capacity_extension.py` | Table 14(b), FbinstTool extraction and carving columns | Analyzes each base image, compares the detected hidden-area start and size with the provisioned configuration, then extracts (metadata present) or carves (metadata deleted) the FbinstTool files and checks each file's MD5. For Bootice images it runs the same delegation as `run_e3_delegation.py`. |
+| `dataset_gen/run_e3_delegation.py` | Table 14(b), Bootice delegation column; Section 7.4 | Extracts the Bootice hidden FAT32 volume of each metadata-present image as a raw file and runs The Sleuth Kit on it: `fsstat` (file-system type), `fls` (file listing) and `icat` (file export), then checks each file's MD5. |
+| `dataset_gen/cfreds_31_md5.csv` | Section 6, the 31 NIST CFReDS files | File name, size and MD5 of the 31 original files; the reference for every MD5 check above. |
+
+The other results were produced by run drivers that are kept with their result
+records in the dataset, under `scripts/analysis/`. These are the RQ1 runs on P1–P4
+and N1–N10 (`RQ1_config_rerun/`), the aligned-collision cases (`X1X3/`) and the
+Path A/B rows of Table 16 (`AB/`). Those drivers contain the paths of the
+measurement host.
+
+## Requirements
+
+- Windows: the scripts call the CLI and The Sleuth Kit as `.exe` files.
+- Python 3.10 or later.
+- `pyewf` (libewf Python bindings), for `run_e1_cpp_cli.py` and `run_d0d3_current_numbering.py`.
+- `FBBForensicsCLI.exe` built from `cpp/` at this tag, with its Qt runtime reachable.
+  If another Qt installation comes first on `PATH`, pass `--qt-bin` to `run_e1_cpp_cli.py`.
+- The Sleuth Kit for Windows (`fls.exe`, `icat.exe`, `fsstat.exe`), for `run_e7_capacity_extension.py` and `run_e3_delegation.py`.
+
+## Input images
+
+All five scripts read the 16 adversarial-corpus base images from the dataset folder
+`images/extraction_carving/`:
+
+```
+Fbinst_{4,64,128,256}GB_{Extract,Carving}.E01
+Bootice_{4,64,128,256}GB_{Extract,Carving}.E01
+```
+
+`Extract` holds the 31 files with their metadata present; `Carving` holds them with
+their metadata deleted. The FAT16 images in the same folder are not used here.
+
+## Running
+
+Run from `Review/dataset_gen`. Replace `<images>`, `<cli>` and `<tsk-bin>` with the
+image folder, the path of `FBBForensicsCLI.exe` and The Sleuth Kit `bin` folder.
+
+```
+python run_e1_cpp_cli.py --images <images> --cli <cli> --out out/table16
+python run_d0d3_current_numbering.py --images <images> --out out/d0d3
+python run_e7_capacity_extension.py --images <images> --cli <cli> --tsk-bin <tsk-bin> --truth cfreds_31_md5.csv --out out/capacity
+python run_e3_delegation.py --src <images> --cli <cli> --tsk-bin <tsk-bin> --truth cfreds_31_md5.csv --out out/delegation
+```
+
+Useful options:
+
+- `run_e1_cpp_cli.py`: `--mutations A3A6,A3A7` runs a subset of conditions,
+  `--families Bootice/EasyBoot` runs one tool family, and `--workers N` sets the
+  number of concurrent CLI runs (default 4).
+- `run_e7_capacity_extension.py` and `run_e3_delegation.py`: `--only 128GB` limits the
+  run to the images whose name contains the given text.
+
+## Outputs
+
+| Script | Main output files |
+|---|---|
+| `run_e1_cpp_cli.py` | `e1_cpp_summary.json` (one row per image and condition), `e1_cpp_matrix.md`, `runtime.json`; raw files under `fixtures/` and case folders under `cases/` |
+| `run_d0d3_current_numbering.py` | `d0d3_current.json`, `d0d3_current.md` |
+| `run_e7_capacity_extension.py` | `e7_results.json` (location, extraction, carving and delegation per image) |
+| `run_e3_delegation.py` | `e3_delegation.md`, `e3_execution_status.json` (source hashes before and after, TSK version, per-image results), `e3_capability_matrix.md`, `e3_runtime.md` |
+
+## Disk space
+
+- `run_e1_cpp_cli.py` writes one sparse raw file per image and condition (192 for the
+  full run). Each file's logical size reaches the end of the medium's normal partition, but only 8 MiB
+  hold data (from the start, or from 64 MiB in for A7 and A3A7).
+- When `analyze` hands a Bootice volume in an E01 to The Sleuth Kit, the CLI first copies
+  the whole medium to a raw file in `TEMP`. `run_e7_capacity_extension.py` therefore needs free space in
+  `TEMP` equal to the medium size, up to 256 GB. `run_e3_delegation.py` writes one
+  1,000 MiB raw file per image to its output folder.

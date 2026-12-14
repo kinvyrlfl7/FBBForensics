@@ -1,4 +1,4 @@
-"""FbinstTool layout constants shared by the E1 generator and detector."""
+"""On-disk offsets and constants used by the D0--D3 detector."""
 
 from __future__ import annotations
 

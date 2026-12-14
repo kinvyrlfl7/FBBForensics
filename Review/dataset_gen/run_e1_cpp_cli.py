@@ -1,4 +1,4 @@
-"""Run E1 against the C++ V2 CLI using deterministic sparse raw fixtures.
+"""Released-tool decisions on the perturbed adversarial corpus (Table 16, condition rows).
 
 The original E01 files are opened only with pyewf and only their first 8 MiB
 are read.  Each mutation is stored in a separate sparse raw fixture large
@@ -17,14 +17,20 @@ import subprocess
 import sys
 from collections import Counter
 
+import shutil
+import time
+
 import pyewf
 
 
 SECTOR = 512
 PREFIX_BYTES = 8 * 1024 * 1024
-PERTURBATIONS = ("clean", "A1", "A2", "A3", "A4", "A5", "A6", "A2A5", "A3A5")
+PERTURBATIONS = ("clean", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A2A5", "A3A5", "A3A6", "A3A7")
+
+# A7 moves the whole layout this far in, crossing sixteen 4 MiB scan chunks.
+DEEP_PLACEMENT_SECTORS = 64 * 1024 * 1024 // SECTOR
 FBINST_IMAGES = (
-    "Fbinst_4GB_Extract.E01", "Fbinst_4GB_Carving.E01", "Fbinbst_64GB_Extract.E01", "Fbinst_64GB_Carving.E01",
+    "Fbinst_4GB_Extract.E01", "Fbinst_4GB_Carving.E01", "Fbinst_64GB_Extract.E01", "Fbinst_64GB_Carving.E01",
     "Fbinst_128GB_Extract.E01", "Fbinst_128GB_Carving.E01", "Fbinst_256GB_Extract.E01", "Fbinst_256GB_Carving.E01",
 )
 BOOTICE_IMAGES = (
@@ -59,7 +65,7 @@ def zero(data: bytearray, offset: int, size: int) -> None:
 
 
 def perturb(tool: str, prefix: bytes, name: str) -> tuple[bytes, int, str]:
-    """Apply the E1 A1--A6/A2A5/A3A5 definitions to an in-memory prefix."""
+    """Apply one Table 16 condition to an in-memory prefix; returns (data, shift in sectors, class)."""
 
     data = bytearray(prefix)
     signature = 0x1B4 if tool == "FbinstTool" else 0x47
@@ -101,23 +107,49 @@ def perturb(tool: str, prefix: bytes, name: str) -> tuple[bytes, int, str]:
             zero(data, 63 * SECTOR + 0x0E, 2)
         return bytes(data), 0, "(ii)"
     if name == "A6":
-        return b"\0" * (2 * SECTOR) + bytes(data), 2, "(i)"
+        return bytes(data), 2, "(i)"
+    if name == "A7":
+        # Deep placement: the layout is unchanged, only its position moves.
+        return bytes(data), DEEP_PLACEMENT_SECTORS, "(i)"
     if name == "A2A5":
         no_signature, _, _ = perturb(tool, bytes(data), "A2")
         return perturb(tool, no_signature, "A5")
     if name == "A3A5":
         no_signature, _, _ = perturb(tool, bytes(data), "A3")
         return perturb(tool, no_signature, "A5")
+    # Composed like A3A5: strip every repeated signature, then apply the A6 (2-sector)
+    # or A7 (64 MiB) layout shift; shift and class come from the second step.
+    if name == "A3A6":
+        no_signature, _, _ = perturb(tool, bytes(data), "A3")
+        return perturb(tool, no_signature, "A6")
+    if name == "A3A7":
+        no_signature, _, _ = perturb(tool, bytes(data), "A3")
+        return perturb(tool, no_signature, "A7")
     raise ValueError(f"Unsupported perturbation: {name}")
 
 
 def required_sectors(tool: str, clean_prefix: bytes, shift: int) -> int:
+    """Logical size the fixture must expose.
+
+    The V2 detector validates the *normal* MBR partition entry against the image
+    size as well as the hidden area, so a fixture sized to the hidden area alone
+    makes every in-range check fail on an otherwise untouched image.  Take the
+    farthest end of either region.
+    """
+
     if tool == "FbinstTool":
         sub = 64 * SECTOR
         area = u16(clean_prefix, sub + 10) + u32(clean_prefix, sub + 12)
     else:
         custom = 96 * SECTOR
         area = u32(clean_prefix, custom + 502) + u32(clean_prefix, custom + 506)
+
+    # Normal partition entry in the MBR (offset 0x1BE); its extent is what the
+    # detector's range checks compare against.
+    mbr_entry = 0x1BE
+    normal_end = u32(clean_prefix, mbr_entry + 8) + u32(clean_prefix, mbr_entry + 12)
+    area = max(area, normal_end)
+
     return max(area + shift, (len(clean_prefix) + shift * SECTOR + SECTOR - 1) // SECTOR)
 
 
@@ -129,12 +161,14 @@ def set_sparse(path: Path) -> None:
                        stderr=subprocess.DEVNULL, check=False)
 
 
-def write_fixture(path: Path, content: bytes, logical_sectors: int) -> None:
+def write_fixture(path: Path, content: bytes, logical_sectors: int, shift: int = 0) -> None:
+    """Write `content` at sector `shift`, leaving the gap sparse."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb"):
         pass
     set_sparse(path)
     with path.open("r+b") as output:
+        output.seek(shift * SECTOR)
         output.write(content)
         output.seek(logical_sectors * SECTOR - 1)
         output.write(b"\0")
@@ -167,7 +201,7 @@ def write_report(out_dir: Path, rows: list[dict[str, object]]) -> None:
     lines = [
         "# E1 C++ V2 Native CLI Results", "",
         "Each case was analyzed by `cpp/bin/Release/FBBForensicsCLI.exe` using a sparse raw fixture generated from a read-only 8 MiB E01 prefix.",
-        "The cells are native final states, not the legacy Python D0--D3 ladder.", "",
+        "The cells are the CLI's final states; the D0--D3 rule variants come from run_d0d3_current_numbering.py.", "",
     ]
     for tool in ("FbinstTool", "Bootice/EasyBoot"):
         group = [row for row in rows if row["tool"] == tool]
@@ -175,6 +209,8 @@ def write_report(out_dir: Path, rows: list[dict[str, object]]) -> None:
         lines.extend([f"## {tool}", "", f"| Mutation | Label | Native Result Across {image_count} Image(s) | MBR-unallocated dump |", "|---|---|---|---|"])
         for mutation in PERTURBATIONS:
             subset = [row for row in group if row["mutation"] == mutation]
+            if not subset:  # condition not selected with --mutations
+                continue
             dumps = aggregate_cell([str(row["dump_result"]) for row in subset])
             lines.append(f"| {mutation} | {subset[0]['label']} | {aggregate_cell([str(row['result']) for row in subset])} | {dumps} |")
         lines.append("")
@@ -193,7 +229,20 @@ def main() -> int:
                         help="Maximum concurrent C++ CLI analyses; default: 4.")
     parser.add_argument("--dump-unallocated", action="store_true",
                         help="For A5/A2A5/A3A5 only, dump every MBR-unallocated range after analysis. May require substantial disk space.")
+    parser.add_argument("--mutations", default=",".join(PERTURBATIONS),
+                        help="Comma-separated subset of conditions (default: all 12).")
+    parser.add_argument("--families", default="FbinstTool,Bootice/EasyBoot",
+                        help="Comma-separated tool families to run (default: both).")
+    parser.add_argument("--qt-bin", type=Path,
+                        help="Qt bin directory to put first on PATH for the CLI (only needed if another Qt is on PATH).")
     args = parser.parse_args()
+    if args.qt_bin:
+        os.environ["PATH"] = str(args.qt_bin) + os.pathsep + os.environ.get("PATH", "")
+    parser_families = [family.strip() for family in args.families.split(",") if family.strip()]
+    selected = [m.strip() for m in args.mutations.split(",") if m.strip()]
+    if any(m not in PERTURBATIONS for m in selected):
+        parser.error("unknown mutation in --mutations")
+    wall_start = time.perf_counter()
     if not args.cli.is_file():
         parser.error(f"C++ CLI not found: {args.cli}")
     if not 1 <= args.max_images_per_tool <= 8:
@@ -202,6 +251,8 @@ def main() -> int:
         parser.error("--workers must be between 1 and 8")
     inventory = ([("FbinstTool", name) for name in FBINST_IMAGES[:args.max_images_per_tool]]
                  + [("Bootice/EasyBoot", name) for name in BOOTICE_IMAGES[:args.max_images_per_tool]])
+    # Optional family filter (--families).
+    inventory = [(tool, name) for tool, name in inventory if tool in parser_families]
     missing = [name for _, name in inventory if not (args.images / name).is_file()]
     if missing:
         parser.error("Missing required E01 image(s): " + ", ".join(missing))
@@ -209,23 +260,28 @@ def main() -> int:
     fixtures = args.out / "fixtures"
     cases = args.out / "cases"
     args.out.mkdir(parents=True, exist_ok=True)
-    jobs: list[tuple[str, str, str, bytes, int, str, Path, Path]] = []
+    jobs: list[tuple[str, str, str, bytes, int, str, Path, Path, int]] = []
     for tool, image_name in inventory:
         source = args.images / image_name
         print(f"[load] {image_name}", flush=True)
         prefix, _ = read_e01_prefix(source)
-        for mutation in PERTURBATIONS:
+        for mutation in selected:
             altered, shift, label = perturb(tool, prefix, mutation)
             stem = f"{source.stem}_{mutation}"
             fixture = fixtures / tool.replace("/", "_").replace(" ", "_") / f"{stem}.raw"
             case_dir = cases / tool.replace("/", "_").replace(" ", "_") / stem
-            jobs.append((tool, image_name, mutation, altered, required_sectors(tool, prefix, shift), label, fixture, case_dir))
+            jobs.append((tool, image_name, mutation, altered, required_sectors(tool, prefix, shift), label, fixture, case_dir, shift))
 
-    def run_job(job: tuple[str, str, str, bytes, int, str, Path, Path]) -> dict[str, object]:
-        tool, image_name, mutation, altered, sectors, label, fixture, case_dir = job
-        write_fixture(fixture, altered, sectors)
+    def run_job(job: tuple[str, str, str, bytes, int, str, Path, Path, int]) -> dict[str, object]:
+        tool, image_name, mutation, altered, sectors, label, fixture, case_dir, shift = job
+        write_fixture(fixture, altered, sectors, shift)
         process = None
+        started = time.perf_counter()
         for _attempt in range(2):
+            # Start each attempt from an empty case dir (the CLI appends to an
+            # existing partition.db); case dirs are kept after the run.
+            if case_dir.exists():
+                shutil.rmtree(case_dir)
             process = subprocess.run([str(args.cli), "analyze", "--source", str(fixture), "--case-dir", str(case_dir)],
                                      text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, check=False)
@@ -243,9 +299,13 @@ def main() -> int:
                                   text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, check=False)
             dump_result = "Completed" if dump.returncode == 0 else f"Failed: {(dump.stderr or dump.stdout).strip()}"
+        elapsed = time.perf_counter() - started
+        (case_dir / "cli_stdout.log").write_text(process.stdout or "", encoding="utf-8")
+        (case_dir / "cli_stderr.log").write_text(process.stderr or "", encoding="utf-8")
         return {"tool": tool, "image": image_name, "mutation": mutation, "label": label,
                 "fixture": str(fixture), "result": result, "detail": detail, "dump_result": dump_result,
-                "exit_code": process.returncode}
+                "exit_code": process.returncode, "case_dir": str(case_dir), "shift_sectors": shift,
+                "fixture_sectors": sectors, "elapsed_s": round(elapsed, 3)}
 
     rows: list[dict[str, object]] = []
     worker_count = 1 if args.dump_unallocated else args.workers
@@ -256,7 +316,10 @@ def main() -> int:
             rows.append(row)
             print(f"[done] {row['image']} {row['mutation']}: {row['result']}", flush=True)
     write_report(args.out, rows)
-    print(f"[report] {args.out}")
+    wall = time.perf_counter() - wall_start
+    (args.out / "runtime.json").write_text(json.dumps({"wall_clock_s": round(wall, 1), "workers": worker_count,
+                                                        "jobs": len(rows)}, indent=2), encoding="utf-8")
+    print(f"[report] {args.out} wall={wall:.1f}s")
     return 0
 
 

@@ -1,8 +1,0 @@
-{
-  "executablePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "headless": true,
-  "args": [
-    "--disable-gpu",
-    "--no-sandbox"
-  ]
-}

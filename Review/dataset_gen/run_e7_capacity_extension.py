@@ -1,19 +1,18 @@
-"""E7 --- extend RQ1 localization and RQ2/RQ3 file-level evaluation across capacities.
+"""Hidden-area location and file-level results across the four capacities (Table 14(b)).
 
-RQ2 and RQ3 were previously evaluated on one 128 GB medium (n=1).  The adversarial
-base images built for section 5.3 already hold the same 31 CFReDS files at four
-capacities in both metadata states, so the file-level evaluation can be repeated
-across capacities without provisioning new media.
-
-The same `analyze` pass also yields the detected hidden-area start and size, which
-RQ1 currently evidences with four O/X rows.  Ground truth for that comparison is the
-*provisioned* configuration (Bootice 1 GB hidden volume; FbinstTool 30 MiB Primary +
-1 GB Extended) --- not a field re-read from the image, which would be circular.
+Each adversarial-corpus base image (FbinstTool and Bootice; 4, 64, 128 and 256 GB;
+metadata present and deleted) is analyzed with the released CLI.  The detected
+hidden-area start and size are compared with the provisioned configuration
+(Bootice 1000 MiB hidden volume; FbinstTool 30 MiB Primary + 1000 MiB Extended),
+not with a field re-read from the image.  FbinstTool files are then extracted
+(metadata present) or carved (metadata deleted), and the Bootice volume is handed
+to The Sleuth Kit; every recovered file is compared by MD5 with the 31 originals.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -33,10 +32,9 @@ PROVISIONED = {
     "FbinstTool": {"primary_bytes": 30 * MIB, "extended_bytes": 1000 * MIB},
 }
 
-FBINST_IMAGES = ("Fbinst_4GB", "Fbinbst_64GB", "Fbinst_128GB", "Fbinst_256GB")
+FBINST_IMAGES = ("Fbinst_4GB", "Fbinst_64GB", "Fbinst_128GB", "Fbinst_256GB")
 BOOTICE_IMAGES = ("Bootice_4GB", "Bootice_64GB", "Bootice_128GB", "Bootice_256GB")
-# 64 GB Fbinst uses the verified spelling variant for the Extract image only.
-FBINST_OVERRIDE = {("Fbinbst_64GB", "Carving"): "Fbinst_64GB"}
+FBINST_OVERRIDE: dict[tuple[str, str], str] = {}
 
 
 def md5(path: Path) -> str:
@@ -56,6 +54,15 @@ def parse_ground_truth(tex: Path) -> dict[str, str]:
         truth[name.replace(chr(92) + "_", "_")] = digest.lower()
     if len(truth) != 31:
         raise SystemExit(f"expected 31 ground-truth files, parsed {len(truth)}")
+    return truth
+
+
+def load_truth_csv(path: Path) -> dict[str, str]:
+    """Ground truth from a CSV with columns file, bytes, md5 (cfreds_31_md5.csv)."""
+    with path.open(newline="", encoding="utf-8") as stream:
+        truth = {row["file"]: row["md5"].lower() for row in csv.DictReader(stream)}
+    if len(truth) != 31:
+        raise SystemExit(f"expected 31 ground-truth files, read {len(truth)}")
     return truth
 
 
@@ -206,15 +213,19 @@ def main() -> int:
     parser.add_argument("--images", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--tsk-bin", required=True, type=Path)
-    parser.add_argument("--sections", required=True, type=Path,
-                        help="Manuscript sections directory holding 5_Experimental_Setup.tex")
+    truth_source = parser.add_mutually_exclusive_group(required=True)
+    truth_source.add_argument("--truth", type=Path,
+                              help="CSV of the 31 original files (file, bytes, md5), e.g. cfreds_31_md5.csv")
+    truth_source.add_argument("--sections", type=Path,
+                              help="LaTeX sections directory holding 5_Experimental_Setup.tex (table tab:hidden_test_files)")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--only", default="", help="Substring filter on the image stem (smoke tests)")
     parser.add_argument("--reuse", action="store_true",
                         help="Skip the analyze pass when the case database already exists.")
     args = parser.parse_args()
 
-    truth = parse_ground_truth(args.sections / "5_Experimental_Setup.tex")
+    truth = (load_truth_csv(args.truth) if args.truth
+             else parse_ground_truth(args.sections / "5_Experimental_Setup.tex"))
     fls, icat = args.tsk_bin / "fls.exe", args.tsk_bin / "icat.exe"
     for binary in (args.cli, fls, icat):
         if not binary.is_file():
