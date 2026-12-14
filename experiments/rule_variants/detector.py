@@ -198,7 +198,7 @@ def _detect_one(buf: bytes, level: str, total_sectors: int, tool: str) -> dict[s
 
 
 def detect(buf: bytes, level: str, total_sectors: int, tool: str | None = None) -> dict[str, Any]:
-    """Detect FbinstTool and/or Bootice using the shared E1 ablation path."""
+    """Detect FbinstTool and/or Bootice under rule variant `level` (D0--D3)."""
     if level not in _LEVELS:
         raise ValueError(f"Unsupported detection level: {level}")
     if total_sectors <= 0:

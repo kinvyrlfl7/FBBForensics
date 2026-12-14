@@ -1,8 +1,8 @@
 """Rule variants D0--D3 on the perturbed adversarial corpus (Table 16, rows D0--D3).
 
 The first 8 MiB of each base image is read with pyewf, every perturbation is
-applied in memory exactly as in `run_e1_cpp_cli.py`, and the four rule variants
-in `af_dataset.detector` are evaluated on the result.  Evasion recall is taken
+applied in memory exactly as in `perturbation_cli.py`, and the four rule variants
+in `rule_variants.detector` are evaluated on the result.  Evasion recall is taken
 over A1, A2, A3, A4 and A6 (denominator 40 per tool).
 """
 
@@ -16,14 +16,14 @@ from typing import Any
 
 import pyewf
 
-from af_dataset.detector import detect
+from rule_variants.detector import detect
 
 SECTOR = 512
 READ_SIZE = 8 * 1024 * 1024
 LEVELS = ("D0", "D1", "D2", "D3")
 PERTURBATIONS = ("clean", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A2A5", "A3A5")
 
-# Matches run_e1_cpp_cli.py: 64 MiB deep placement.
+# Matches perturbation_cli.py: 64 MiB deep placement.
 DEEP_PLACEMENT_SECTORS = 64 * 1024 * 1024 // SECTOR
 
 # Evasion recall is defined over the function-preserving conditions minus the
@@ -150,14 +150,14 @@ def main() -> int:
             print(f"  {mutation:<6} {label} " + " ".join(f"{lv}={outcomes[lv]}" for lv in LEVELS), flush=True)
 
     payload = {
-        "runner": "D0--D3 ablation, current perturbation numbering",
+        "runner": "Rule variants D0--D3 under the perturbation conditions",
         "denominator": list(DENOMINATOR),
         "counts": {t: {lv: {"passes": c[0], "total": c[1]} for lv, c in d.items()} for t, d in counts.items()},
         "rows": rows,
     }
-    (args.out / "d0d3_current.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    (args.out / "perturbation_rule_variants.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    lines = ["# D0--D3 ablation on the current perturbation set", "",
+    lines = ["# Rule variants D0--D3 under the perturbation conditions", "",
              "Denominator: " + ", ".join(DENOMINATOR) + f" ({len(DENOMINATOR)} conditions x 8 images = {len(DENOMINATOR) * 8} per tool family).", "",
              "| Level | FbinstTool | Bootice |", "|---|---:|---:|"]
     for lv in LEVELS:
@@ -173,7 +173,7 @@ def main() -> int:
                 c = Counter(r["outcomes"][lv] for r in subset)
                 cells.append(next(iter(c)) if len(c) == 1 else "/".join(f"{k}*{v}" for k, v in sorted(c.items())))
             lines.append(f"| {mutation} | {subset[0]['label']} | {tool} | " + " | ".join(cells) + " |")
-    (args.out / "d0d3_current.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (args.out / "perturbation_rule_variants.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines[:12]))
     return 0
 

@@ -20,10 +20,10 @@ the CLI built from `cpp/`:
 
 | Script | Manuscript result |
 | --- | --- |
-| `run_e1_cpp_cli.py` | Table 16: CLI decisions under the 12 perturbation conditions |
-| `run_d0d3_current_numbering.py` | Table 16: rule variants D0–D3 (reference detectors in `af_dataset/`) |
-| `run_e7_capacity_extension.py` | Table 14(b): FbinstTool extraction and carving at 4, 64, 128 and 256 GB |
-| `run_e3_delegation.py` | Table 14(b) and Section 7.4: Bootice hidden volume handed to The Sleuth Kit |
+| `perturbation_cli.py` | Table 16: CLI decisions under the 12 perturbation conditions |
+| `perturbation_rule_variants.py` | Table 16: rule variants D0–D3 (reference detectors in `rule_variants/`) |
+| `capacity_recovery.py` | Table 14(b): FbinstTool extraction and carving at 4, 64, 128 and 256 GB |
+| `bootice_delegation.py` | Table 14(b) and Section 7.4: Bootice hidden volume handed to The Sleuth Kit |
 
 The input images are in the FBBForensics Evaluation Dataset, shared as eight ZIP
 archives at <https://drive.google.com/drive/folders/1F9EHNnFvP5mcEiTUeG7xhGRltmdWcQZp>.

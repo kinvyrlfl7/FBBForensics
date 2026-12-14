@@ -233,9 +233,9 @@ def main() -> int:
 
     source_hashes_after = {path.name: sha256(path) for path in images}
     if source_hashes_before != source_hashes_after:
-        raise RuntimeError("An E01 source hash changed during E3")
+        raise RuntimeError("An E01 source hash changed during the run")
     if sha256(main_cpp) != main_cpp_hash_before:
-        raise RuntimeError("main.cpp was modified during E3")
+        raise RuntimeError("main.cpp was modified during the run")
 
     result_rows = []
     failures = []
@@ -250,7 +250,7 @@ def main() -> int:
         for failure in result["failures"]:
             failures.append(f"- `{result['image']}`: {failure}")
     delegation = [
-        "# E3 Standard-Tool Delegation Validation",
+        "# Bootice delegation to The Sleuth Kit",
         "",
         "## Scope",
         "",
@@ -269,21 +269,21 @@ def main() -> int:
         "\n".join(failures) if failures else "No failure cell was recorded. No condition was changed and no retry was performed.",
         "",
     ]
-    (args.out / "e3_delegation.md").write_text("\n".join(delegation), encoding="utf-8")
+    (args.out / "bootice_delegation.md").write_text("\n".join(delegation), encoding="utf-8")
 
-    capability = """# E3 Capability-Matrix Note
+    capability = """# Bootice delegation: scope note
 
 *Recovery rate for the contribution-region samples is undefined rather than unfavourable, since none of the six existing tools detects the region.*
 
-The contribution-region samples provide no detected region for the six-tool comparison, so a recovery-rate, time, or memory ranking across those tools has no defined input. E3 therefore records only delegation: a hidden-volume raw/dd image extracted by FBBForensics is passed to a standard forensic tool and checked for FAT32 recognition, file listing, and file-content hash agreement. This is not a comparative ranking.
+The contribution-region samples provide no detected region for the six-tool comparison, so a recovery-rate, time, or memory ranking across those tools has no defined input. This run therefore records only delegation: a hidden-volume raw/dd image extracted by FBBForensics is passed to a standard forensic tool and checked for FAT32 recognition, file listing, and file-content hash agreement. This is not a comparative ranking.
 """
-    (args.out / "e3_capability_matrix.md").write_text(capability, encoding="utf-8")
+    (args.out / "bootice_delegation_note.md").write_text(capability, encoding="utf-8")
 
     benchmark_rows = existing_benchmark_rows(args.out / 'work')
     runtime_lines = [
-        "# E3 Runtime Notes",
+        "# Bootice delegation: runtime notes",
         "",
-        "This is a secondary operational record, not forensic validation or software benchmarking. FBBForensics timing and memory values below are existing BenchmarkRecorder records only; this E3 runner did not create new BenchmarkRecorder measurements.",
+        "This is a secondary operational record, not forensic validation or software benchmarking. FBBForensics timing and memory values below are existing BenchmarkRecorder records only; this script did not create new BenchmarkRecorder measurements.",
         "",
         "## Existing BenchmarkRecorder records",
         "",
@@ -302,7 +302,7 @@ The contribution-region samples provide no detected region for the six-tool comp
             timing_rows.append([command, str(len(values)), f"{min(values):.6f}", f"{statistics.median(values):.6f}", f"{max(values):.6f}"])
     runtime_lines.append(markdown_table(timing_rows, ["Command", "Natural observations", "Minimum seconds", "Median seconds", "Maximum seconds"]))
     runtime_lines.append("Each entry is a raw observation from the required TSK parsing commands; no separate repeated-measurement design was performed.")
-    (args.out / "e3_runtime.md").write_text("\n".join(runtime_lines) + "\n", encoding="utf-8")
+    (args.out / "bootice_delegation_runtime.md").write_text("\n".join(runtime_lines) + "\n", encoding="utf-8")
 
     status = {
         "targets": [path.name for path in images],
@@ -322,8 +322,8 @@ The contribution-region samples provide no detected region for the six-tool comp
             "main_cpp_unchanged": True,
         },
     }
-    (args.out / "e3_execution_status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
-    print(f"E3 delegation validation complete: {args.out}")
+    (args.out / "bootice_delegation_status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
+    print(f"Bootice delegation check complete: {args.out}")
     return 0
 
 

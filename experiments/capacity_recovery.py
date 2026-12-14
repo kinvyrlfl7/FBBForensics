@@ -292,10 +292,10 @@ def main() -> int:
         rows.append(row)
         shutil.rmtree(work, ignore_errors=True)
 
-    (args.out / "e7_results.json").write_text(
-        json.dumps({"runner": "E7 capacity extension", "rows": rows}, ensure_ascii=False, indent=2),
+    (args.out / "capacity_recovery.json").write_text(
+        json.dumps({"runner": "Capacity recovery", "rows": rows}, ensure_ascii=False, indent=2),
         encoding="utf-8")
-    print(f"\ndone: {len(rows)} images -> {args.out / 'e7_results.json'}")
+    print(f"\ndone: {len(rows)} images -> {args.out / 'capacity_recovery.json'}")
     return 0
 
 
