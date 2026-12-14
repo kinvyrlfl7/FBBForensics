@@ -44,10 +44,6 @@ fbinsttool_carving/
 FileCarving_TestImages/
 Hidden_TestImages/
 
-# The standard carving fixtures are deliberately versioned through Git LFS.
-!FileCarving_TestImages/
-!FileCarving_TestImages/**
-
 # Bundled binary tool/dependency drops
 third-party/
 testdisk-7.2/
@@ -57,9 +53,15 @@ testdisk-*.zip
 tools/bin/
 tools/*.log
 *.obj
+cpp/tools/external/
+experiments/out/
 
 # OS/editor noise
 Thumbs.db
 Desktop.ini
 *.tmp
 *.bak
+
+# Python runtime cache
+__pycache__/
+*.py[cod]

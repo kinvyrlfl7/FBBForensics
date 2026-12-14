@@ -1,0 +1,4 @@
+# Raw-image analysis uses only Python's standard library.
+# Install these optional native modules to enable E01 and FAT/TSK integrations.
+pyewf
+pytsk3
